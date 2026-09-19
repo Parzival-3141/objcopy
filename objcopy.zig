@@ -13,6 +13,8 @@ const help =
     \\  --add-section <section>=<file>          Add a section named <section> with the contents of <file> to the output. Can be specified multiple times to add multiple sections.
     \\  -R, --remove-section <section>          Remove the specified section from the output. Can be specified multiple times to remove multiple sections simultaneously.
     \\  --set-section-flags <section>=<flags>   Set flags of <section> to <flags>, represented as a comma separated list. Can be specified multiple times to update multiple sections.
+    // @Todo document section flags
+    \\
 ;
 
 pub fn main(init: std.process.Init) !void {
@@ -39,7 +41,8 @@ pub fn main(init: std.process.Init) !void {
             else
                 fatal("unexpected positional argument: '{s}'", .{arg});
         } else if (strEql(arg, "-h") or strEql(arg, "--help")) {
-            return std.debug.print("{s}\n", .{help}); // @Todo print to stdout
+            var w = std.Io.File.stdout().writer(io, &.{}); // unbuffered, no need to flush
+            return w.interface.writeAll(help) catch w.err.?;
         } else if (strEql(arg, "-O") or strEql(arg, "--output-target")) {
             const opt = args.next() orelse fatal("expected another argument after '{s}'", .{arg});
             opt_output_target =
@@ -62,23 +65,24 @@ pub fn main(init: std.process.Init) !void {
             try opt_remove_sections.append(arena, opt);
         } else if (strEql(arg, "--set-section-flags")) {
             const opt = args.next() orelse fatal("expected another argument after '{s}'", .{arg});
-            const split = splitOption(opt) orelse fatal("unrecognized argument: '{s}', expected <section>=<flags>", .{opt});
+
+            // @Cleanup
+            const first, const second = std.mem.cutScalar(u8, opt, '=') orelse fatal("unrecognized argument: '{s}', expected <section>=<flags>", .{opt});
+            if (first.len == 0) fatal("unrecognized argument: '{s}', expected <section>=<flags>", .{opt});
+            if (second.len == 0) fatal("unrecognized argument: '{s}', expected comma seperated flags", .{opt});
 
             var flags: SectionFlags = .{};
-            if (split.second.len > 0) {
-                var iter = std.mem.splitScalar(u8, split.second, ',');
-                while (iter.next()) |flag| {
-                    if (flag.len == 0) continue;
-                    inline for (@typeInfo(SectionFlags).@"struct".fields) |field| {
-                        if (strEql(flag, field.name)) {
-                            @field(flags, field.name) = true;
-                            break;
-                        }
-                    } else std.log.warn("skipping unrecognized section flag: '{s}'", .{flag});
-                }
+            var iter = std.mem.splitScalar(u8, second, ',');
+            while (iter.next()) |flag| {
+                inline for (@typeInfo(SectionFlags).@"struct".fields) |field| {
+                    if (strEql(flag, field.name)) {
+                        @field(flags, field.name) = true;
+                        break;
+                    }
+                } else fatal("unrecognized section flag: '{s}'", .{flag});
             }
 
-            try opt_set_section_flags.append(arena, .{ .section_name = split.first, .flags = flags });
+            try opt_set_section_flags.append(arena, .{ .section_name = first, .flags = flags });
         } else fatal("unrecognized argument: '{s}'", .{arg});
     }
 
@@ -140,6 +144,7 @@ pub fn main(init: std.process.Init) !void {
 
     if (removed_sections) for (elf_obj.shdr_table.alive.items) |alive_id| {
         const alive_section = &elf_obj.shdr_table.storage.items[@intFromEnum(alive_id)];
+        std.debug.assert(!alive_section.dead);
 
         const S = struct {
             pub fn isDeadLink(link: elf.Word, obj: ElfObj) ?*ElfObj.Shdr {
@@ -229,7 +234,7 @@ pub fn main(init: std.process.Init) !void {
                 }
 
                 // @Incomplete it seems LLVM doesn't handle stripping groups entirely to spec.
-                // The docs say that all sections in a group must be added/removed together,
+                // The spec says that all sections in a group must be added/removed together,
                 // whereas LLVM only removes individual sections at a time according to user
                 // input. The question is, which is more useful? Maybe have flags for both
                 // behaviors?
@@ -278,11 +283,13 @@ pub fn main(init: std.process.Init) !void {
                     }
 
                     if (S.isDeadLink(@intFromEnum(sym.st_shndx), elf_obj)) |dead_section| {
-                        fatal("section '{s}' cannot be removed: ({s}+0x{x}) has relocation against symbol '{s}'", .{
+                        fatal("section '{s}' cannot be removed: section '{s}'(+0x{x}) has relocation in table '{s}' against symbol '{s}' in '{s}'", .{
                             dead_section.name(elf_obj),
                             elf_obj.shdr_table.storage.items[alive_section.sh_info].name(elf_obj),
                             rel.offset,
+                            alive_section.name(elf_obj),
                             sym.name(elf_obj, symtab),
+                            dead_section.name(elf_obj),
                         });
                     }
                 }
@@ -340,7 +347,10 @@ pub fn main(init: std.process.Init) !void {
         const section = &elf_obj.shdr_table.storage.items[@intFromEnum(id)];
         for (opt_set_section_flags.items) |set_flags| {
             if (strEql(set_flags.section_name, section.name(elf_obj))) {
-                std.log.debug("setting section flags: {s}", .{set_flags.section_name}); // @Todo print flags
+                std.log.debug("setting section flags: {s} ({f})", .{
+                    set_flags.section_name,
+                    set_flags.flags,
+                });
                 section.setFlags(set_flags.flags, elf_obj.header.machine == .X86_64);
             }
         }
@@ -388,6 +398,17 @@ const SectionFlags = packed struct {
     merge: bool = false,
     strings: bool = false,
     large: bool = false,
+
+    pub fn format(flags: SectionFlags, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var written = false;
+        inline for (@typeInfo(SectionFlags).@"struct".fields) |field| {
+            if (@field(flags, field.name)) {
+                if (written) try writer.writeByte(',');
+                try writer.writeAll(field.name);
+                written = true;
+            }
+        }
+    }
 };
 
 /// Deserialized ELF file. 32/64bit and endian agnostic.
@@ -400,6 +421,7 @@ const ElfObj = struct {
 
     phdr_table: []elf.Elf64.Phdr,
     shdr_table: StableArray(Shdr),
+    /// Half sized
     shstrtab: Shdr.Ref,
 
     pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !ElfObj {
@@ -568,6 +590,7 @@ const ElfObj = struct {
             }
         }.lessThan);
 
+        // Layout section contents
         for (shdrs_sorted_by_content_offset) |id| {
             const section = &obj.shdr_table.storage.items[@intFromEnum(id)];
             if (section.sh_type == .NULL) {
@@ -575,6 +598,7 @@ const ElfObj = struct {
                 std.debug.assert(section.contents == .original);
                 std.debug.assert(section.original_size == 0);
                 std.debug.assert(section.final_size == 0);
+                // null sections do not have contents
                 continue;
             }
 
@@ -598,6 +622,7 @@ const ElfObj = struct {
             offset += section.final_size;
         }
 
+        // Update final indices of alive items
         for (obj.shdr_table.alive.items, 0..) |id, i| {
             obj.shdr_table.storage.items[@intFromEnum(id)].final_index = @intCast(i);
         }
@@ -800,7 +825,6 @@ const ElfObj = struct {
 
     fn insertShString(
         obj: ElfObj,
-        // @Todo ElfObj should probably have it's own allocator
         allocator: Allocator,
         str: []const u8,
     ) Allocator.Error!u32 {
@@ -934,6 +958,7 @@ const ElfObj = struct {
         st_name: elf.Word,
         st_info: elf.Elf64.Sym.Info,
         st_other: elf.STV,
+        /// Half sized
         st_shndx: Shdr.Ref,
         st_value: elf.Elf64.Addr,
         st_size: elf.Xword,
@@ -1070,7 +1095,7 @@ const ElfObj = struct {
                 const sh_flags: elf.Word = @bitCast(section.sh_flags);
                 try writer.writeAll("flags: ");
                 var written: u8 = 0;
-                for ([_]elf.Xword{
+                for ([_]elf.Word{
                     elf.SHF_WRITE,      elf.SHF_ALLOC,
                     elf.SHF_EXECINSTR,  elf.SHF_MERGE,
                     elf.SHF_STRINGS,    elf.SHF_INFO_LINK,
@@ -1273,7 +1298,7 @@ test splitOption {
 
     try std.testing.expectEqual(null, splitOption(""));
     try std.testing.expectEqual(null, splitOption("abc"));
-    try std.testing.expectEqual(null, splitOption("abc=")); // @Todo this case shouldn't return null
+    try std.testing.expectEqual(null, splitOption("abc="));
     try std.testing.expectEqual(null, splitOption("=abc"));
 }
 
