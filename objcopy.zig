@@ -74,9 +74,9 @@ pub fn main(init: std.process.Init) !void {
             var flags: SectionFlags = .{};
             var iter = std.mem.splitScalar(u8, second, ',');
             while (iter.next()) |flag| {
-                inline for (@typeInfo(SectionFlags).@"struct".fields) |field| {
-                    if (strEql(flag, field.name)) {
-                        @field(flags, field.name) = true;
+                inline for (@typeInfo(SectionFlags).@"struct".field_names) |field_name| {
+                    if (strEql(flag, field_name)) {
+                        @field(flags, field_name) = true;
                         break;
                     }
                 } else fatal("unrecognized section flag: '{s}'", .{flag});
@@ -115,7 +115,7 @@ pub fn main(init: std.process.Init) !void {
         var i: usize = 0;
         while (i < elf_obj.shdr_table.alive.items.len) {
             const id = elf_obj.shdr_table.alive.items[i];
-            const shdr = &elf_obj.shdr_table.storage.items[@intFromEnum(id)];
+            const shdr = &elf_obj.shdr_table.storage.items[@backingInt(id)];
             std.debug.assert(!shdr.dead);
 
             // it's fine if we can't find the section to remove;
@@ -143,7 +143,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (removed_sections) for (elf_obj.shdr_table.alive.items) |alive_id| {
-        const alive_section = &elf_obj.shdr_table.storage.items[@intFromEnum(alive_id)];
+        const alive_section = &elf_obj.shdr_table.storage.items[@backingInt(alive_id)];
         std.debug.assert(!alive_section.dead);
 
         const S = struct {
@@ -189,7 +189,7 @@ pub fn main(init: std.process.Init) !void {
         switch (alive_section.sh_type) {
             .SYMTAB, .DYNSYM => {
                 // sh_link: The section header index of the associated string table.
-                if (S.isDeadLink(@intFromEnum(alive_section.sh_link), elf_obj)) |dead_section| {
+                if (S.isDeadLink(@backingInt(alive_section.sh_link), elf_obj)) |dead_section| {
                     fatal(
                         "string table '{s}' cannot be removed because it's referenced by symbol table '{s}'",
                         .{ dead_section.name(elf_obj), alive_section.name(elf_obj) },
@@ -202,19 +202,19 @@ pub fn main(init: std.process.Init) !void {
                 var i: usize = 0;
                 while (i < symtab.alive.items.len) {
                     const sym_id = symtab.alive.items[i];
-                    const sym = &symtab.storage.items[@intFromEnum(sym_id)];
+                    const sym = &symtab.storage.items[@backingInt(sym_id)];
                     std.debug.assert(!sym.dead);
-                    switch (@intFromEnum(sym.st_shndx)) {
+                    switch (@backingInt(sym.st_shndx)) {
                         std.elf.SHN_LORESERVE...std.elf.SHN_HIRESERVE => {
                             i += 1;
                             continue;
                         },
                         else => {},
                     }
-                    if (elf_obj.shdr_table.storage.items[@intFromEnum(sym.st_shndx)].dead) {
+                    if (elf_obj.shdr_table.storage.items[@backingInt(sym.st_shndx)].dead) {
                         std.log.debug("removing symbol: {s} [{d}]", .{
                             sym.name(elf_obj, alive_section),
-                            @intFromEnum(sym_id),
+                            @backingInt(sym_id),
                         });
                         std.debug.assert(sym_id == symtab.alive.orderedRemove(i));
                         try symtab.dead.append(arena, sym_id);
@@ -226,7 +226,7 @@ pub fn main(init: std.process.Init) !void {
             },
             .GROUP => {
                 // sh_link: The section header index of the associated symbol table.
-                if (S.isDeadLink(@intFromEnum(alive_section.sh_link), elf_obj)) |dead_section| {
+                if (S.isDeadLink(@backingInt(alive_section.sh_link), elf_obj)) |dead_section| {
                     fatal(
                         "symbol table '{s}' cannot be removed because it's referenced by group section '{s}'",
                         .{ dead_section.name(elf_obj), alive_section.name(elf_obj) },
@@ -250,7 +250,7 @@ pub fn main(init: std.process.Init) !void {
             },
             .REL, .RELA => {
                 // sh_link: The section header index of the associated symbol table.
-                if (S.isDeadLink(@intFromEnum(alive_section.sh_link), elf_obj)) |dead_section| {
+                if (S.isDeadLink(@backingInt(alive_section.sh_link), elf_obj)) |dead_section| {
                     fatal(
                         "symbol table '{s}' cannot be removed because it's referenced by relocation section '{s}'",
                         .{ dead_section.name(elf_obj), alive_section.name(elf_obj) },
@@ -266,23 +266,23 @@ pub fn main(init: std.process.Init) !void {
                 }
 
                 // check relocation entries for references to dead sections
-                const symtab = &elf_obj.shdr_table.storage.items[@intFromEnum(alive_section.sh_link)];
+                const symtab = &elf_obj.shdr_table.storage.items[@backingInt(alive_section.sh_link)];
                 if (symtab.sh_type != .SYMTAB) fatal("bad REL.sh_link, expected SYMTAB, got {t}", .{symtab.sh_type}); // @Cleanup should we be verifying links during removal?
 
                 for (alive_section.contents.relocs.alive.items) |rel_id| {
-                    const rel = &alive_section.contents.relocs.storage.items[@intFromEnum(rel_id)];
+                    const rel = &alive_section.contents.relocs.storage.items[@backingInt(rel_id)];
                     if (rel.info.sym == 0) continue;
 
                     // @Todo check if symbol is dead?
                     const sym = &symtab.contents.symtab.storage.items[rel.info.sym];
-                    switch (@intFromEnum(sym.st_shndx)) {
+                    switch (@backingInt(sym.st_shndx)) {
                         // symbols with reserved shndx values don't reference a section, and can therefore be ignored
                         // @Incomplete handle SHN_XINDEX
                         std.elf.SHN_LORESERVE...std.elf.SHN_HIRESERVE => continue,
                         else => {},
                     }
 
-                    if (S.isDeadLink(@intFromEnum(sym.st_shndx), elf_obj)) |dead_section| {
+                    if (S.isDeadLink(@backingInt(sym.st_shndx), elf_obj)) |dead_section| {
                         fatal("section '{s}' cannot be removed: section '{s}'(+0x{x}) has relocation in table '{s}' against symbol '{s}' in '{s}'", .{
                             dead_section.name(elf_obj),
                             elf_obj.shdr_table.storage.items[alive_section.sh_info].name(elf_obj),
@@ -295,7 +295,7 @@ pub fn main(init: std.process.Init) !void {
                 }
             },
             else => {
-                if (S.isDeadLink(@intFromEnum(alive_section.sh_link), elf_obj)) |dead_section| {
+                if (S.isDeadLink(@backingInt(alive_section.sh_link), elf_obj)) |dead_section| {
                     fatal(
                         "section '{s}' cannot be removed because it's referenced by section '{s}'",
                         .{ dead_section.name(elf_obj), alive_section.name(elf_obj) },
@@ -337,14 +337,14 @@ pub fn main(init: std.process.Init) !void {
             .dead = false,
         });
         elf_obj.shdr_table.alive.appendAssumeCapacity(
-            @enumFromInt(elf_obj.shdr_table.storage.items.len - 1),
+            @fromBackingInt(@intCast(elf_obj.shdr_table.storage.items.len - 1)),
         );
     }
 
     // Set section flags
     // @Todo fail on no matches? Would it prevent bugs?
     for (elf_obj.shdr_table.alive.items) |id| {
-        const section = &elf_obj.shdr_table.storage.items[@intFromEnum(id)];
+        const section = &elf_obj.shdr_table.storage.items[@backingInt(id)];
         for (opt_set_section_flags.items) |set_flags| {
             if (strEql(set_flags.section_name, section.name(elf_obj))) {
                 std.log.debug("setting section flags: {s} ({f})", .{
@@ -401,10 +401,10 @@ const SectionFlags = packed struct {
 
     pub fn format(flags: SectionFlags, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         var written = false;
-        inline for (@typeInfo(SectionFlags).@"struct".fields) |field| {
-            if (@field(flags, field.name)) {
+        inline for (@typeInfo(SectionFlags).@"struct".field_names) |field_name| {
+            if (@field(flags, field_name)) {
                 if (written) try writer.writeByte(',');
-                try writer.writeAll(field.name);
+                try writer.writeAll(field_name);
                 written = true;
             }
         }
@@ -432,6 +432,10 @@ const ElfObj = struct {
         if (header.shstrndx == elf.SHN_UNDEF)
             fatal("missing section .shstrtab: zig objcopy requires the section name string table in order to run", .{});
 
+        const SHN_XINDEX = std.elf.SHN_HIRESERVE;
+        if (header.shstrndx == SHN_XINDEX)
+            fatal("e_shstrndx has value 'SHN_XINDEX'. This feature is currently unsupported.", .{}); // @Incomplete
+
         const phdrs = try allocator.alloc(elf.Elf64.Phdr, header.phnum);
         errdefer allocator.free(phdrs);
 
@@ -440,25 +444,24 @@ const ElfObj = struct {
 
         for (0..header.phnum) |i| {
             try file_reader.seekTo(header.phoff + i * header.phentsize);
-            phdrs[i] = @bitCast(
-                try elf.takeProgramHeader(&file_reader.interface, header.is_64, header.endian),
-            );
+            phdrs[i] = try elf.takeProgramHeader(&file_reader.interface, header.is_64, header.endian);
         }
 
         // load section headers
         for (0..header.shnum) |i| {
             try file_reader.seekTo(header.shoff + i * header.shentsize);
-            const sh: elf.Elf64.Shdr = @bitCast(
-                try elf.takeSectionHeader(&file_reader.interface, header.is_64, header.endian),
+            // @Cleanup remove cast when takeSectionHeader() returns Elf64.Shdr instead of a deprecated type
+            const sh: *const elf.Elf64.Shdr = @ptrCast(
+                &try elf.takeSectionHeader(&file_reader.interface, header.is_64, header.endian),
             );
 
-            shdrtab.alive.appendAssumeCapacity(@enumFromInt(i));
+            shdrtab.alive.appendAssumeCapacity(@fromBackingInt(@intCast(i)));
             shdrtab.storage.appendAssumeCapacity(.{
                 .sh_name = sh.name,
                 .sh_type = sh.type,
                 .sh_flags = sh.flags.shf,
                 .sh_addr = sh.addr,
-                .sh_link = @enumFromInt(sh.link),
+                .sh_link = @fromBackingInt(@intCast(sh.link)),
                 .sh_info = sh.info,
                 .sh_addralign = sh.addralign,
                 .sh_entsize = sh.entsize,
@@ -475,7 +478,7 @@ const ElfObj = struct {
                 .SYMTAB, .DYNSYM => {
                     const num_syms = sh.original_size / sh.sh_entsize;
                     if (sh.sh_info > num_syms) fatal("invalid symbol table section header: bad sh_info", .{});
-                    if (@intFromEnum(sh.sh_link) == std.elf.SHN_UNDEF) fatal("invalid symbol table section header: bad sh_link", .{});
+                    if (@backingInt(sh.sh_link) == std.elf.SHN_UNDEF) fatal("invalid symbol table section header: bad sh_link", .{});
 
                     sh.contents = .{ .symtab = try .initAliveCapacity(allocator, num_syms) };
                     errdefer sh.contents.symtab.deinit(allocator);
@@ -491,18 +494,17 @@ const ElfObj = struct {
                                 else => |e| return e,
                             };
 
-                            const SHN_XINDEX = std.elf.SHN_HIRESERVE;
                             if (sym.shndx == SHN_XINDEX) fatal( // @Incomplete
                                 "symbol [{d}] has st_shndx value 'SHN_XINDEX'. This feature is currently unsupported.",
                                 .{i},
                             );
 
-                            sh.contents.symtab.alive.appendAssumeCapacity(@enumFromInt(i));
+                            sh.contents.symtab.alive.appendAssumeCapacity(@fromBackingInt(@intCast(i)));
                             sh.contents.symtab.storage.appendAssumeCapacity(.{
                                 .st_name = sym.name,
                                 .st_info = sym.info,
                                 .st_other = sym.other.visibility,
-                                .st_shndx = @enumFromInt(sym.shndx),
+                                .st_shndx = @fromBackingInt(@intCast(sym.shndx)),
                                 .st_value = sym.value,
                                 .st_size = sym.size,
                                 .dead = false,
@@ -520,7 +522,7 @@ const ElfObj = struct {
                         inline else => |is_64| {
                             const ElfN = if (is_64) std.elf.Elf64 else std.elf.Elf32;
 
-                            sh.contents.relocs.alive.appendAssumeCapacity(@enumFromInt(i));
+                            sh.contents.relocs.alive.appendAssumeCapacity(@fromBackingInt(@intCast(i)));
                             const rel = sh.contents.relocs.storage.addOneAssumeCapacity();
                             rel.offset = try file_reader.interface.takeInt(
                                 ElfN.Addr,
@@ -559,7 +561,7 @@ const ElfObj = struct {
             .header = header,
             .phdr_table = phdrs,
             .shdr_table = shdrtab,
-            .shstrtab = @enumFromInt(header.shstrndx),
+            .shstrtab = @fromBackingInt(@intCast(header.shstrndx)),
         };
     }
 
@@ -586,13 +588,13 @@ const ElfObj = struct {
         std.mem.sort(ShdrId, shdrs_sorted_by_content_offset, obj.shdr_table.storage.items, struct {
             pub fn lessThan(storage: []const Shdr, a: ShdrId, b: ShdrId) bool {
                 // sections with `null_offset`s will be sorted to the end
-                return storage[@intFromEnum(a)].original_offset < storage[@intFromEnum(b)].original_offset;
+                return storage[@backingInt(a)].original_offset < storage[@backingInt(b)].original_offset;
             }
         }.lessThan);
 
         // Layout section contents
         for (shdrs_sorted_by_content_offset) |id| {
-            const section = &obj.shdr_table.storage.items[@intFromEnum(id)];
+            const section = &obj.shdr_table.storage.items[@backingInt(id)];
             if (section.sh_type == .NULL) {
                 section.final_offset = 0;
                 std.debug.assert(section.contents == .original);
@@ -624,15 +626,15 @@ const ElfObj = struct {
 
         // Update final indices of alive items
         for (obj.shdr_table.alive.items, 0..) |id, i| {
-            obj.shdr_table.storage.items[@intFromEnum(id)].final_index = @intCast(i);
+            obj.shdr_table.storage.items[@backingInt(id)].final_index = @intCast(i);
         }
 
         for (obj.shdr_table.alive.items) |id| {
-            const sh = &obj.shdr_table.storage.items[@intFromEnum(id)];
+            const sh = &obj.shdr_table.storage.items[@backingInt(id)];
             switch (sh.contents) {
                 .symtab => |symtab| {
                     for (symtab.alive.items, 0..) |sym_id, i| {
-                        const sym = &symtab.storage.items[@intFromEnum(sym_id)];
+                        const sym = &symtab.storage.items[@backingInt(sym_id)];
                         std.debug.assert(!sym.dead);
                         sym.final_index = i;
                     }
@@ -663,26 +665,24 @@ const ElfObj = struct {
             inline else => |is_64| {
                 const ElfN = if (is_64) elf.Elf64 else elf.Elf32;
 
-                var ident_buf: [elf.EI.NIDENT]u8 = @splat(0);
-                ident_buf[0..4].* = elf.MAGIC.*;
-                ident_buf[elf.EI.CLASS] = @intFromEnum(if (is_64) elf.CLASS.@"64" else elf.CLASS.@"32");
-                ident_buf[elf.EI.DATA] = @intFromEnum(switch (obj.header.endian) {
-                    .little => elf.DATA.@"2LSB",
-                    .big => elf.DATA.@"2MSB",
-                });
-                ident_buf[elf.EI.VERSION] = 1;
-                ident_buf[elf.EI.OSABI] = @intFromEnum(obj.header.os_abi);
-                ident_buf[elf.EI.ABIVERSION] = obj.header.abi_version;
-
                 const ehdr: ElfN.Ehdr = .{
-                    .ident = ident_buf,
+                    .ident = .{
+                        .class = if (is_64) .@"64" else .@"32",
+                        .data = switch (obj.header.endian) {
+                            .little => .@"2LSB",
+                            .big => .@"2MSB",
+                        },
+                        .version = 1,
+                        .osabi = obj.header.os_abi,
+                        .abiversion = obj.header.abi_version,
+                    },
                     .type = obj.header.type,
                     .machine = obj.header.machine,
                     .version = 1,
                     .entry = @intCast(obj.header.entry),
                     .phoff = @intCast(obj.header.phoff),
                     .shoff = @intCast(obj.header.shoff),
-                    .flags = 0, // @Incomplete
+                    .flags = .{ .int = 0 }, // @Incomplete
                     .ehsize = @sizeOf(ElfN.Ehdr),
                     .phentsize = obj.header.phentsize,
                     .phnum = obj.header.phnum,
@@ -709,7 +709,7 @@ const ElfObj = struct {
                 }
 
                 for (obj.shdr_table.alive.items) |id| {
-                    const section: *const Shdr = &obj.shdr_table.storage.items[@intFromEnum(id)];
+                    const section: *const Shdr = &obj.shdr_table.storage.items[@backingInt(id)];
                     std.debug.assert(!section.dead);
                     std.debug.assert(section.final_offset != Shdr.null_offset);
                     try output.interface.flush();
@@ -730,14 +730,14 @@ const ElfObj = struct {
                         },
                         .symtab => |symtab| {
                             for (symtab.alive.items) |sym_id| {
-                                const sym: *const Symbol = &symtab.storage.items[@intFromEnum(sym_id)];
+                                const sym: *const Symbol = &symtab.storage.items[@backingInt(sym_id)];
                                 std.debug.assert(!sym.dead);
                                 const tgt_sym: ElfN.Sym = .{
                                     .name = sym.st_name,
                                     .info = sym.st_info,
                                     .other = .{ .visibility = sym.st_other },
                                     .shndx = switch (sym.st_shndx) {
-                                        .abs, .common, .xindex => |val| @intCast(@intFromEnum(val)),
+                                        .abs, .common, .xindex => |val| @intCast(@backingInt(val)),
                                         else => @intCast(sym.st_shndx.get(obj).final_index),
                                     },
                                     .value = @intCast(sym.st_value),
@@ -749,7 +749,7 @@ const ElfObj = struct {
                         .strtab => |strtab| try output.interface.writeAll(strtab.items),
                         .relocs => |relocs| {
                             for (relocs.alive.items) |rel_id| {
-                                const rel: *const Relocation = &relocs.storage.items[@intFromEnum(rel_id)];
+                                const rel: *const Relocation = &relocs.storage.items[@backingInt(rel_id)];
                                 try output.interface.writeInt(
                                     ElfN.Addr,
                                     @intCast(rel.offset),
@@ -789,7 +789,7 @@ const ElfObj = struct {
                 try output.interface.flush();
                 try output.seekTo(obj.header.shoff);
                 for (obj.shdr_table.alive.items) |id| {
-                    const section: *const Shdr = &obj.shdr_table.storage.items[@intFromEnum(id)];
+                    const section: *const Shdr = &obj.shdr_table.storage.items[@backingInt(id)];
                     std.debug.assert(!section.dead);
                     const shdr: ElfN.Shdr = .{
                         .name = section.sh_name,
@@ -882,7 +882,7 @@ const ElfObj = struct {
         /// Original `sh_offset` field. Used for reading data from the input file.
         /// Sections that don't originate from the input should use the `null_offset` value.
         original_offset: elf.Elf64.Off = null_offset,
-        /// Original `sh_offset` field. Used for reading data from the input file.
+        /// Original `sh_size` field. Used for reading data from the input file.
         original_size: elf.Xword = 0,
 
         /// Whether this Shdr has been removed from the object
@@ -894,6 +894,7 @@ const ElfObj = struct {
         const Ref = enum(elf.Word) {
             undef = elf.SHN_UNDEF,
 
+            // @Todo move to "HalfRef" type
             // These only apply for index fields that are Half sized,
             // (i.e. st_shndx, e_shnum, and e_shstrndx), otherwise
             // they should be ignored and the index treated as normal.
@@ -903,14 +904,14 @@ const ElfObj = struct {
             _,
 
             fn reserved(r: Ref) bool {
-                const i = @intFromEnum(r);
+                const i = @backingInt(r);
                 return elf.SHN_LORESERVE <= i and i <= elf.SHN_HIRESERVE;
             }
 
             /// This function is safe to call when `r == .undef`
             /// and will return the `SHT_NULL` header.
             fn get(r: Ref, obj: ElfObj) *Shdr {
-                return &obj.shdr_table.storage.items[@intFromEnum(r)];
+                return &obj.shdr_table.storage.items[@backingInt(r)];
             }
         };
 
@@ -998,7 +999,7 @@ const ElfObj = struct {
             try reader.seekTo(sh.original_offset);
             const flags = try reader.interface.takeInt(elf.Word, header.endian);
             for (section_refs) |*ref| {
-                ref.* = @enumFromInt(try reader.interface.takeInt(elf.Word, header.endian));
+                ref.* = @fromBackingInt(@intCast(try reader.interface.takeInt(elf.Word, header.endian)));
             }
 
             return .{ .flags = flags, .sections = .fromOwnedSlice(section_refs) };
@@ -1050,7 +1051,7 @@ const ElfObj = struct {
         var symtab_shdr: ?*const Shdr = null;
         try writer.writeAll("\nSection Headers:\n");
         for (obj.shdr_table.alive.items, 0..) |id, i| {
-            const section: *const Shdr = &obj.shdr_table.storage.items[@intFromEnum(id)];
+            const section: *const Shdr = &obj.shdr_table.storage.items[@backingInt(id)];
             if (section.sh_type == .SYMTAB) symtab_shdr = section;
 
             const sh_type = switch (section.sh_type) {
@@ -1064,6 +1065,7 @@ const ElfObj = struct {
                 .NOTE,
                 .NOBITS,
                 .REL,
+                .RELR,
                 .SHLIB,
                 .DYNSYM,
                 .INIT_ARRAY,
@@ -1079,10 +1081,10 @@ const ElfObj = struct {
                 .GNU_VERNEED => "GNU_VERNEED",
                 .GNU_VERSYM => "GNU_VERSYM",
                 .X86_64_UNWIND => "X86_64_UNWIND",
-                else => |sh_type| switch (@intFromEnum(sh_type)) {
-                    @intFromEnum(elf.SHT.LOOS)...@intFromEnum(elf.SHT.HIOS) => "OS_unknown",
-                    @intFromEnum(elf.SHT.LOPROC)...@intFromEnum(elf.SHT.HIPROC) => "PROC_unknown",
-                    @intFromEnum(elf.SHT.LOUSER)...@intFromEnum(elf.SHT.HIUSER) => "USER_unknown",
+                _ => |sh_type| switch (@backingInt(sh_type)) {
+                    @backingInt(elf.SHT.LOOS)...@backingInt(elf.SHT.HIOS) => "OS_unknown",
+                    @backingInt(elf.SHT.LOPROC)...@backingInt(elf.SHT.HIPROC) => "PROC_unknown",
+                    @backingInt(elf.SHT.LOUSER)...@backingInt(elf.SHT.HIUSER) => "USER_unknown",
                     else => "unknown",
                 },
             };
@@ -1092,41 +1094,24 @@ const ElfObj = struct {
                 .{ i, section.name(obj), sh_type },
             );
             {
-                const sh_flags: elf.Word = @bitCast(section.sh_flags);
                 try writer.writeAll("flags: ");
                 var written: u8 = 0;
-                for ([_]elf.Word{
-                    elf.SHF_WRITE,      elf.SHF_ALLOC,
-                    elf.SHF_EXECINSTR,  elf.SHF_MERGE,
-                    elf.SHF_STRINGS,    elf.SHF_INFO_LINK,
-                    elf.SHF_LINK_ORDER, elf.SHF_OS_NONCONFORMING,
-                    elf.SHF_GROUP,      elf.SHF_TLS,
-                    elf.SHF_COMPRESSED, elf.SHF_MASKOS,
-                    elf.SHF_EXCLUDE,    elf.SHF_MASKPROC,
-                    // EXCLUDE isn't masked out of MASKPROC because it collides with
-                    // some obscure PROC flags. See `Shdr.setFlags` for details.
-                }, [_][]const u8{
-                    "WRITE",      "ALLOC",
-                    "EXEC",       "MERGE",
-                    "STRINGS",    "INFO_LINK",
-                    "LINK_ORDER", "OS_NONCONFORMING",
-                    "GROUP",      "TLS",
-                    "COMPRESSED", "MASKOS",
-                    "EXCLUDE",    "MASKPROC",
-                }) |flag, name| {
-                    if (sh_flags & flag > 0) {
+                const SHF_info = @typeInfo(elf.SHF).@"struct";
+                inline for (SHF_info.field_names, SHF_info.field_types) |field_name, FieldType| {
+                    const field = &@field(section.sh_flags, field_name);
+                    if ((FieldType == bool and field.*) or (@typeInfo(FieldType) == .@"union" and field.MASK > 0)) {
                         if (written > 0) {
                             try writer.writeByte('|');
                             written += 1;
                         }
-                        try writer.writeAll(name);
-                        written += @intCast(name.len);
+                        try writer.writeAll(field_name);
+                        written += @intCast(field_name.len);
                     }
                 }
-                if (written == 0 and sh_flags > 0) {
+                if (written == 0 and @backingInt(section.sh_flags) > 0) {
                     var counter: std.Io.Writer.Discarding = .init(&.{});
-                    counter.writer.print("0x{x}", .{sh_flags}) catch unreachable;
-                    try writer.print("0x{x}", .{sh_flags});
+                    counter.writer.print("0x{x}", .{@backingInt(section.sh_flags)}) catch unreachable;
+                    try writer.print("0x{x}", .{@backingInt(section.sh_flags)});
                     written += @intCast(counter.count);
                 }
                 try writer.splatByteAll(' ', 15 -| written);
@@ -1151,7 +1136,7 @@ const ElfObj = struct {
             const symbols = section.contents.symtab.alive.items;
             const syms_to_print = symbols[0..@min(symbols.len, 80)];
             for (syms_to_print, 0..) |sym_id, i| {
-                const sym: *const Symbol = &section.contents.symtab.storage.items[@intFromEnum(sym_id)];
+                const sym: *const Symbol = &section.contents.symtab.storage.items[@backingInt(sym_id)];
                 const st_name = getStrTabEntry(
                     section.sh_link.get(obj).contents.strtab.items,
                     sym.st_name,
@@ -1166,8 +1151,8 @@ const ElfObj = struct {
                     .FILE => "FILE",
                     .COMMON => "COMMON",
                     .TLS => "TLS",
-                    else => |st_type| switch (@intFromEnum(st_type)) {
-                        @intFromEnum(STT.LOOS)...@intFromEnum(STT.HIOS) => blk: {
+                    _ => |st_type| switch (@backingInt(st_type)) {
+                        @backingInt(STT.LOOS)...@backingInt(STT.HIOS) => blk: {
                             if (obj.header.os_abi == .GNU) {
                                 if (st_type == STT.GNU_IFUNC) break :blk "GNU_IFUNC";
                             } else if (obj.header.os_abi == .HPUX) {
@@ -1176,7 +1161,7 @@ const ElfObj = struct {
                             }
                             break :blk "OS_unknown";
                         },
-                        @intFromEnum(STT.LOPROC)...@intFromEnum(STT.HIPROC) => blk: {
+                        @backingInt(STT.LOPROC)...@backingInt(STT.HIPROC) => blk: {
                             if (obj.header.machine == .SPARC) {
                                 if (st_type == STT.SPARC_REGISTER) break :blk "SPARC_REGISTER";
                             } else if (obj.header.machine == .PARISC) {
@@ -1197,14 +1182,14 @@ const ElfObj = struct {
                     .LOCAL => "LOCAL",
                     .GLOBAL => "GLOBAL",
                     .WEAK => "WEAK",
-                    else => |st_bind| switch (@intFromEnum(st_bind)) {
-                        @intFromEnum(STB.LOOS)...@intFromEnum(STB.HIOS) => blk: {
+                    _ => |st_bind| switch (@backingInt(st_bind)) {
+                        @backingInt(STB.LOOS)...@backingInt(STB.HIOS) => blk: {
                             if (obj.header.os_abi == .GNU) {
                                 if (st_bind == STB.GNU_UNIQUE) break :blk "GNU_UNIQUE";
                             }
                             break :blk "OS_unknown";
                         },
-                        @intFromEnum(STB.LOPROC)...@intFromEnum(STB.HIPROC) => blk: {
+                        @backingInt(STB.LOPROC)...@backingInt(STB.HIPROC) => blk: {
                             if (obj.header.machine == .MIPS) {
                                 if (st_bind == STB.MIPS_SPLIT_COMMON) break :blk "MIPS_SPLIT_COMMON";
                             }
