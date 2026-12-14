@@ -23,6 +23,7 @@ const help =
     // \\                                                      binary
     \\  --add-section <section>=<file>                  Add a section named <section> with the contents of <file> to the output. Can be specified multiple times.
     \\  -R, --remove-section <section>                  Remove a section from the output. Can be specified multiple times.
+    \\  --set-section-alignment <section>=<align>       Set <section>'s alignment in bytes. Must be a power of 2. Can be specified multiple times.
     \\  --set-section-flags <section>=<flag[,flag...]>  Set <section>'s properties based on the specified <flags>. Can be specified multiple times.
     \\                                                  Supported flags: alloc, load, noload, readonly, exclude, debug, code, data, rom, share, contents, merge, strings, large.
     \\
@@ -52,6 +53,7 @@ pub fn main(init: std.process.Init) !void {
     var opt_add_sections: std.ArrayList(AddSection) = .empty;
     var opt_remove_sections: std.ArrayList([]const u8) = .empty;
     var opt_set_section_flags: std.ArrayList(SetSectionFlags) = .empty;
+    var opt_set_section_aligns: std.ArrayList(SetSectionAlignment) = .empty;
     var opt_input: ?[]const u8 = null;
     var opt_output: ?[]const u8 = null;
 
@@ -105,6 +107,13 @@ pub fn main(init: std.process.Init) !void {
             }
 
             try opt_set_section_flags.append(arena, .{ .section_name = first, .flags = flags });
+        } else if (strEql(arg, "--set-section-alignment")) {
+            const opt = args.next() orelse fatal("expected another argument after '{s}'", .{arg});
+            const first, const second = std.mem.cutScalar(u8, opt, '=') orelse fatal("unrecognized argument: '{s}', expected <section>=<align>", .{opt});
+            if (first.len == 0 or second.len == 0) fatal("invalid argument: '{s}', expected <section>=<align>", .{opt});
+            const alignment = std.fmt.parseUnsigned(u64, second, 0) catch |err| fatal("invalid alignment '{s}': {t}", .{ second, err });
+            if (alignment != 0 and !std.math.isPowerOfTwo(alignment)) fatal("invalid alignment '{s}': expected 0 or a power of 2, got {d}", .{ opt, alignment });
+            try opt_set_section_aligns.append(arena, .{ .section_name = first, .alignment = alignment });
         } else fatal("unrecognized argument: '{s}'", .{arg});
     }
 
@@ -130,6 +139,7 @@ pub fn main(init: std.process.Init) !void {
     try elf_obj.removeSections(arena, opt_remove_sections.items);
     try elf_obj.addSections(io, arena, opt_add_sections.items);
     elf_obj.setSectionFlags(opt_set_section_flags.items);
+    elf_obj.setSectionAlignments(opt_set_section_aligns.items);
     try elf_obj.computeFinalLayout(arena);
 
     std.debug.print("{f}\n", .{elf_obj});
@@ -155,6 +165,11 @@ pub const AddSection = struct {
 pub const SetSectionFlags = struct {
     section_name: []const u8,
     flags: SectionFlags,
+};
+pub const SetSectionAlignment = struct {
+    section_name: []const u8,
+    /// Guaranteed to be 0 or a power of 2.
+    alignment: u64,
 };
 
 pub const SectionFlags = packed struct {

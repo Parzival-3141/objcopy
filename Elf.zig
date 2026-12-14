@@ -672,6 +672,23 @@ pub fn setSectionFlags(obj: *const Elf, set_section_flags: []const objcopy.SetSe
     }
 }
 
+// @Todo merge with setSectionFlags?
+pub fn setSectionAlignments(obj: *const Elf, set_section_aligns: []const objcopy.SetSectionAlignment) void {
+    // @Todo fail on no matches? Would it prevent bugs?
+    for (obj.shdr_table.alive.items) |id| {
+        const section = &obj.shdr_table.storage.items[@backingInt(id)];
+        for (set_section_aligns) |set_align| {
+            if (std.mem.eql(u8, set_align.section_name, section.name(obj))) {
+                std.log.debug("setting section alignment: {s} ({B})", .{
+                    set_align.section_name,
+                    set_align.alignment,
+                });
+                section.sh_addralign = set_align.alignment;
+            }
+        }
+    }
+}
+
 fn getShStringTable(obj: *const Elf) []const u8 {
     return obj.shstrtab.get(obj).contents.strtab.items;
 }
