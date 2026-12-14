@@ -130,13 +130,13 @@ pub fn main(init: std.process.Init) !void {
     try elf_obj.removeSections(arena, opt_remove_sections.items);
     try elf_obj.addSections(io, arena, opt_add_sections.items);
     elf_obj.setSectionFlags(opt_set_section_flags.items);
-    try elf_obj.computeFinalLayout(io, arena);
+    try elf_obj.computeFinalLayout(arena);
 
     std.debug.print("{f}\n", .{elf_obj});
 
     var out_buffer: [4096]u8 = undefined;
     var out_writer = output_file.writer(io, &out_buffer);
-    try elf_obj.write(io, &input_reader, &out_writer, output_ofmt);
+    try elf_obj.write(&input_reader, &out_writer, output_ofmt);
     try out_writer.end();
 }
 
@@ -185,6 +185,6 @@ pub const SectionFlags = packed struct {
     }
 };
 
-fn strEql(a: []const u8, b: []const u8) bool {
+inline fn strEql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
 }

@@ -158,7 +158,7 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
     };
 }
 
-pub fn computeFinalLayout(obj: *Elf, io: std.Io, temp: Allocator) !void {
+pub fn computeFinalLayout(obj: *Elf, temp: Allocator) !void {
     // File layout must be kept in sync with `write()`
     obj.header.phnum = @intCast(obj.phdr_table.len);
     obj.header.shnum = @intCast(obj.shdr_table.alive.items.len);
@@ -204,10 +204,7 @@ pub fn computeFinalLayout(obj: *Elf, io: std.Io, temp: Allocator) !void {
         section.final_size = size: {
             switch (section.contents) {
                 .original => break :size section.original_size,
-                .file => |file| {
-                    const stat = try file.stat(io); // @Todo cache this when adding the section?
-                    break :size stat.size;
-                },
+                .file => |file| break :size file.size,
                 .symtab => |symtab| break :size symtab.alive.items.len * section.sh_entsize,
                 .strtab => |strtab| break :size strtab.items.len,
                 .relocs => |relocs| break :size relocs.alive.items.len * section.sh_entsize,
@@ -246,13 +243,13 @@ pub fn computeFinalLayout(obj: *Elf, io: std.Io, temp: Allocator) !void {
 
 pub fn write(
     obj: *const Elf,
-    io: std.Io,
     input: *std.Io.File.Reader,
     output: *std.Io.File.Writer,
     ofmt: objcopy.ObjectFormat,
 ) !void {
     // File layout must be kept in sync with `computeFinalLayout()`
     _ = ofmt; // @Incomplete
+    const io = input.io;
 
     switch (obj.header.is_64) {
         inline else => |is_64| {
@@ -316,10 +313,10 @@ pub fn write(
                         _ = try output.interface.sendFileAll(input, .limited64(section.original_size));
                     },
                     .file => |file| {
-                        defer file.close(io);
-                        var buf: [1024]u8 = undefined; // @Performance does this need a buffer?
-                        var file_reader = file.reader(io, &buf);
-                        _ = try output.interface.sendFileAll(&file_reader, .unlimited);
+                        defer file.handle.close(io);
+                        var file_reader = file.handle.reader(io, &.{});
+                        const sent = try output.interface.sendFileAll(&file_reader, .unlimited); // unlimited to catch if the file grew too
+                        if (sent != file.size) fatal("add-section race condition! Expected file size: {d}, got {d}", .{ file.size, sent });
                     },
                     .symtab => |symtab| {
                         for (symtab.alive.items) |sym_id| {
@@ -614,20 +611,28 @@ pub fn removeSections(obj: *Elf, arena: Allocator, section_names: []const []cons
     };
 }
 
-pub fn addSections(obj: *Elf, io: std.Io, arena: Allocator, add_sections: []const objcopy.AddSection) !void {
+pub fn addSections(obj: *Elf, io: std.Io, arena: Allocator, add_sections: []const objcopy.AddSection) (std.Io.Cancelable || Allocator.Error)!void {
+    try obj.shdr_table.storage.ensureUnusedCapacity(arena, add_sections.len);
+    try obj.shdr_table.alive.ensureUnusedCapacity(arena, add_sections.len);
+
     for (add_sections) |add| {
         // @Incomplete check if section already exists?
-        // @Incomplete error handling
         std.log.debug("adding section: {s} ({s})", .{ add.section_name, add.file_path });
 
-        // @Todo maybe save file path/handle and only write/copy when necessary? what about TOCTOU errors?
-        const add_file = try std.Io.Dir.cwd().openFile(io, add.file_path, .{});
-        errdefer add_file.close(io);
+        // allow opening directories here to avoid a redundant stat syscall
+        const file = std.Io.Dir.cwd().openFile(io, add.file_path, .{ .lock = .shared }) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| fatal("unable to open file {q}: {t}", .{ add.file_path, e }),
+        };
+        errdefer file.close(io);
 
-        try obj.shdr_table.storage.ensureUnusedCapacity(arena, 1);
-        try obj.shdr_table.alive.ensureUnusedCapacity(arena, 1);
+        const stat = file.stat(io) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => |e| fatal("unable to stat file {q}: {t}", .{ add.file_path, e }),
+        };
+        if (stat.kind != .file) fatal("unable to open file {q}: expected file, got {t}", .{ add.file_path, stat.kind });
+
         const name_idx = try obj.insertShString(arena, add.section_name);
-
         const sh_type: elf.SHT = if (std.mem.startsWith(u8, add.section_name, ".note"))
             .NOTE
         else
@@ -642,7 +647,7 @@ pub fn addSections(obj: *Elf, io: std.Io, arena: Allocator, add_sections: []cons
             .sh_info = 0,
             .sh_addralign = 1,
             .sh_entsize = 0,
-            .contents = .{ .file = add_file },
+            .contents = .{ .file = .{ .handle = file, .size = stat.size } },
             .dead = false,
         });
         obj.shdr_table.alive.appendAssumeCapacity(
@@ -706,7 +711,11 @@ const Shdr = struct {
         /// Untracked contents
         original,
         /// Use contents from a file
-        file: std.Io.File,
+        file: struct {
+            handle: std.Io.File,
+            /// Queried at open-time. The file's size must match this value at use-time.
+            size: u64,
+        },
         /// SHT_SYMTAB or SHT_DYNSYM
         symtab: StableArray(Symbol),
         /// SHT_STRTAB
