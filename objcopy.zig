@@ -6,13 +6,37 @@ const Elf = @import("Elf.zig");
 const help =
     \\Usage: zig objcopy [options] <input-file> <output-file>
     \\
+    \\Supported Formats:
+    \\  elf
+    // \\  coff
+    // \\  macho
+    // \\  ihex (Intel Hex)
+    // \\  binary (Output only)
+    \\
     \\Options:
-    \\  -h, --help                              Print this help and exit.
-    \\  -O, --output-target <format>            Write the output as the specified format. If unspecified, the output format is assumed to be the same as the input file’s format.
-    \\  --add-section <section>=<file>          Add a section named <section> with the contents of <file> to the output. Can be specified multiple times to add multiple sections.
-    \\  -R, --remove-section <section>          Remove the specified section from the output. Can be specified multiple times to remove multiple sections simultaneously.
-    \\  --set-section-flags <section>=<flags>   Set flags of <section> to <flags>, represented as a comma separated list. Can be specified multiple times to update multiple sections.
-    // @Todo document section flags
+    \\  -h, --help                                      Print this help and exit.
+    \\  -O, --output-target <format>                    Write the output in the specified <format>. Defaults to <input-file>'s format if unspecified.
+    // @Todo
+    // \\                                                    Supported Values:
+    // \\                                                      input (default)
+    // \\                                                      ihex
+    // \\                                                      binary
+    \\  --add-section <section>=<file>                  Add a section named <section> with the contents of <file> to the output. Can be specified multiple times.
+    \\  -R, --remove-section <section>                  Remove a section from the output. Can be specified multiple times.
+    \\  --set-section-flags <section>=<flag[,flag...]>  Set <section>'s properties based on the specified <flags>. Can be specified multiple times.
+    \\                                                  Supported flags: alloc, load, noload, readonly, exclude, debug, code, data, rom, share, contents, merge, strings, large.
+    \\
+    \\ELF Options:
+    \\  For ELF objects, these section flags have the following effects:
+    \\    alloc    = Add the SHF_ALLOC flag.
+    \\    load     = If the section has SHT_NOBITS type, mark it as a SHT_PROGBITS section.
+    \\    readonly = If this flag is not specified, add the SHF_WRITE flag.
+    \\    exclude  = Add the SHF_EXCLUDE flag.
+    \\    code     = Add the SHF_EXECINSTR flag.
+    \\    merge    = Add the SHF_MERGE flag.
+    \\    strings  = Add the SHF_STRINGS flag.
+    \\    contents = If the section has SHT_NOBITS type, mark it as a SHT_PROGBITS section.
+    \\    large    = Add the SHF_X86_64_LARGE flag; rejected if the target architecture is not x86_64.
     \\
 ;
 
@@ -57,18 +81,17 @@ pub fn main(init: std.process.Init) !void {
                     fatal("unrecognized object format: {s}", .{opt});
         } else if (strEql(arg, "--add-section")) {
             const opt = args.next() orelse fatal("expected another argument after '{s}'", .{arg});
-            const split = splitOption(opt) orelse fatal("unrecognized argument: '{s}', expected <section>=<file>", .{opt});
-            try opt_add_sections.append(arena, .{ .section_name = split.first, .file_path = split.second });
+            const first, const second = std.mem.cutScalar(u8, opt, '=') orelse fatal("unrecognized argument: '{s}', expected <section>=<file>", .{opt});
+            if (first.len == 0 or second.len == 0) fatal("invalid argument: '{s}', expected <section>=<file>", .{opt});
+            try opt_add_sections.append(arena, .{ .section_name = first, .file_path = second });
         } else if (strEql(arg, "-R") or strEql(arg, "--remove-section")) {
             const opt = args.next() orelse fatal("expected another argument after '{s}'", .{arg});
             try opt_remove_sections.append(arena, opt);
         } else if (strEql(arg, "--set-section-flags")) {
             const opt = args.next() orelse fatal("expected another argument after '{s}'", .{arg});
-
-            // @Cleanup
             const first, const second = std.mem.cutScalar(u8, opt, '=') orelse fatal("unrecognized argument: '{s}', expected <section>=<flags>", .{opt});
-            if (first.len == 0) fatal("unrecognized argument: '{s}', expected <section>=<flags>", .{opt});
-            if (second.len == 0) fatal("unrecognized argument: '{s}', expected comma seperated flags", .{opt});
+            if (first.len == 0) fatal("invalid argument: '{s}', expected <section>=<flags>", .{opt});
+            if (second.len == 0) fatal("invalid argument: '{s}', expected comma seperated flags", .{opt});
 
             var flags: SectionFlags = .{};
             var iter = std.mem.splitScalar(u8, second, ',');
@@ -78,7 +101,7 @@ pub fn main(init: std.process.Init) !void {
                         @field(flags, field_name) = true;
                         break;
                     }
-                } else fatal("unrecognized section flag: '{s}'", .{flag});
+                } else fatal("unrecognized section flag '{s}' in '{s}'", .{ flag, opt });
             }
 
             try opt_set_section_flags.append(arena, .{ .section_name = first, .flags = flags });
@@ -161,34 +184,6 @@ pub const SectionFlags = packed struct {
         }
     }
 };
-
-const SplitResult = struct { first: []const u8, second: []const u8 };
-
-fn splitOption(option: []const u8) ?SplitResult {
-    const separator = '=';
-    if (option.len < 3) return null; // minimum "a=b"
-    for (1..option.len - 1) |i| {
-        if (option[i] == separator) return .{
-            .first = option[0..i],
-            .second = option[i + 1 ..], // cannot overflow
-        };
-    }
-    return null;
-}
-
-test splitOption {
-    {
-        const split = splitOption(".abc=123");
-        try std.testing.expect(split != null);
-        try std.testing.expectEqualStrings(".abc", split.?.first);
-        try std.testing.expectEqualStrings("123", split.?.second);
-    }
-
-    try std.testing.expectEqual(null, splitOption(""));
-    try std.testing.expectEqual(null, splitOption("abc"));
-    try std.testing.expectEqual(null, splitOption("abc="));
-    try std.testing.expectEqual(null, splitOption("=abc"));
-}
 
 fn strEql(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
