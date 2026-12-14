@@ -14,18 +14,17 @@ const help =
     // \\  binary (Output only)
     \\
     \\Options:
-    \\  -h, --help                                      Print this help and exit.
-    \\  -O, --output-target <format>                    Write the output in the specified <format>. Defaults to <input-file>'s format if unspecified.
-    // @Todo
-    // \\                                                    Supported Values:
-    // \\                                                      input (default)
-    // \\                                                      ihex
-    // \\                                                      binary
-    \\  --add-section <section>=<file>                  Add a section named <section> with the contents of <file> to the output. Can be specified multiple times.
-    \\  -R, --remove-section <section>                  Remove a section from the output. Can be specified multiple times.
-    \\  --set-section-alignment <section>=<align>       Set <section>'s alignment in bytes. Must be a power of 2. Can be specified multiple times.
-    \\  --set-section-flags <section>=<flag[,flag...]>  Set <section>'s properties based on the specified <flags>. Can be specified multiple times.
-    \\                                                  Supported flags: alloc, load, noload, readonly, exclude, debug, code, data, rom, share, contents, merge, strings, large.
+    \\  -h, --help                               Print this help and exit.
+    \\  -O, --output-target <format>             Write the output in the specified <format>. Defaults to <input-file>'s format if unspecified.
+    // \\                                             Supported Values:
+    // \\                                               input (default)
+    // \\                                               ihex
+    // \\                                               binary
+    \\  --add-section <name>=<file>              Add section <name> with the contents of <file> to the output. Can be specified multiple times.
+    \\  -R, --remove-section <name>              Remove section <name> from the output. Can be specified multiple times.
+    \\  --set-section-alignment <name>=<align>   Set byte alignment of all sections named <name>. <align> must be a power of 2. Can be specified multiple times.
+    \\  --set-section-flags <name>=<flags>       Overwrite flags of all sections named <name>. <flags> is a comma seperated list. Can be specified multiple times.
+    \\                                           Supported flags: alloc, load, noload, readonly, exclude, debug, code, data, rom, share, contents, merge, strings, large.
     \\
     \\ELF Options:
     \\  For ELF objects, these section flags have the following effects:
@@ -134,6 +133,7 @@ pub fn main(init: std.process.Init) !void {
     var input_buffer: [4096]u8 = undefined;
     var input_reader = input_file.reader(io, &input_buffer);
 
+    // @Incomplete this will eventually live behind an implementation agnostic API
     var elf_obj: Elf = try .read(arena, &input_reader);
 
     try elf_obj.removeSections(arena, opt_remove_sections.items);
