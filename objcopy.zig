@@ -102,7 +102,11 @@ pub fn main(init: std.process.Init) !void {
                         @field(flags, field_name) = true;
                         break;
                     }
-                } else fatal("unrecognized section flag '{s}' in '{s}'", .{ flag, opt });
+                } else {
+                    std.log.err("unrecognized section flag '{s}' in '{s}'", .{ flag, opt });
+                    std.log.info("Supported flags: alloc, load, noload, readonly, exclude, debug, code, data, rom, share, contents, merge, strings, large.", .{});
+                    std.process.exit(1);
+                }
             }
 
             try opt_set_section_flags.append(arena, .{ .section_name = first, .flags = flags });

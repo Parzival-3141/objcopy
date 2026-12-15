@@ -6,19 +6,90 @@ const Allocator = std.mem.Allocator;
 const Elf = @This();
 const fatal = std.process.fatal;
 
-header: elf.Header,
-
 // Program/Section header tables are stored in native-endian format,
 // and depending on target endianness must be byte-swapped on write.
 // Same order as in the input.
 
+header: Header,
 phdr_table: []elf.Elf64.Phdr,
 shdr_table: StableArray(Shdr),
 /// Half sized
 shstrtab: Shdr.Ref,
 
+// @Cleanup remove this when upstream has the flags field
+const Header = struct {
+    is_64: bool,
+    endian: std.lang.Endian,
+    osabi: elf.OSABI,
+    abiversion: u8,
+
+    type: elf.ET,
+    machine: elf.EM,
+    entry: elf.Elf64.Addr,
+    phoff: elf.Elf64.Off,
+    shoff: elf.Elf64.Off,
+    flags: elf.EhdrFlags,
+    phentsize: elf.Half,
+    phnum: elf.Half,
+    shentsize: elf.Half,
+    shnum: elf.Half,
+    shstrndx: elf.Half,
+};
+
 pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
-    const header = try elf.Header.read(&file_reader.interface);
+    const header: Header = blk: {
+        // ident is endian agnostic, it only has single byte fields
+        const ident = file_reader.interface.peekStructPointer(elf.Ident) catch |err| switch (err) {
+            error.EndOfStream => fatal("truncated ELF header", .{}),
+            else => |e| return e,
+        };
+
+        if (!std.mem.eql(u8, &ident.magic, std.elf.MAGIC)) fatal("invalid ELF magic", .{});
+        const is_64: bool = switch (ident.class) {
+            .@"32" => false,
+            .@"64" => true,
+            .NONE => fatal("invalid EI_CLASS value: 'ELFCLASSNONE'", .{}),
+            _ => fatal("unknown EI_CLASS value: '{d}'", .{ident.class}),
+        };
+        const endian: std.lang.Endian = switch (ident.data) {
+            .NONE => return fatal("invalid EI_DATA value 'ELFDATANONE'", .{}),
+            _ => return fatal("unknown EI_DATA value '{d}'", .{ident.data}),
+            .@"2LSB" => .little,
+            .@"2MSB" => .big,
+        };
+        if (ident.version != 1) {
+            fatal("unknown EI_VERSION value '{d}'", .{ident.version});
+        }
+
+        switch (is_64) {
+            inline else => |_is_64| {
+                const ElfN = if (_is_64) elf.Elf64 else elf.Elf32;
+                const ehdr = file_reader.interface.takeStruct(ElfN.Ehdr, endian) catch |err| switch (err) {
+                    error.EndOfStream => fatal("truncated ELF header", .{}),
+                    else => |e| return e,
+                };
+
+                break :blk .{
+                    .is_64 = is_64,
+                    .endian = endian,
+                    .osabi = ident.osabi,
+                    .abiversion = ident.abiversion,
+                    .type = ehdr.type,
+                    .machine = ehdr.machine,
+                    .entry = ehdr.entry,
+                    .phoff = ehdr.phoff,
+                    .shoff = ehdr.shoff,
+                    .flags = ehdr.flags,
+                    .phentsize = ehdr.phentsize,
+                    .phnum = ehdr.phnum,
+                    .shentsize = ehdr.shentsize,
+                    .shnum = ehdr.shnum,
+                    .shstrndx = ehdr.shstrndx,
+                };
+            },
+        }
+    };
+
     // @Todo @Robustness validate input, at least to the degree required to do the work!
 
     // @Todo can we work around this? Are there use cases for running objcopy on files without a shstrtab?
@@ -263,8 +334,8 @@ pub fn write(
                         .big => .@"2MSB",
                     },
                     .version = 1,
-                    .osabi = obj.header.os_abi,
-                    .abiversion = obj.header.abi_version,
+                    .osabi = obj.header.osabi,
+                    .abiversion = obj.header.abiversion,
                 },
                 .type = obj.header.type,
                 .machine = obj.header.machine,
@@ -272,7 +343,7 @@ pub fn write(
                 .entry = @intCast(obj.header.entry),
                 .phoff = @intCast(obj.header.phoff),
                 .shoff = @intCast(obj.header.shoff),
-                .flags = .{ .int = 0 }, // @Incomplete
+                .flags = obj.header.flags,
                 .ehsize = @sizeOf(ElfN.Ehdr),
                 .phentsize = obj.header.phentsize,
                 .phnum = obj.header.phnum,
@@ -860,7 +931,7 @@ const GroupSection = struct {
 
     fn read(
         arena: Allocator,
-        header: elf.Header,
+        header: Header,
         reader: *std.Io.File.Reader,
         sh: Shdr,
     ) !GroupSection {
@@ -890,8 +961,8 @@ pub fn format(obj: *const Elf, writer: *std.Io.Writer) std.Io.Writer.Error!void 
         try writer.print(
             \\  class:           {s}
             \\  endian:          {t}
-            \\  os_abi:          {t}
-            \\  abi_version:     {d}
+            \\  osabi:           {t}
+            \\  abiversion:      {d}
             \\  type:            {t}
             \\  machine:         {t}
             \\  entry:           0x{x}
@@ -905,8 +976,8 @@ pub fn format(obj: *const Elf, writer: *std.Io.Writer) std.Io.Writer.Error!void 
         , .{
             if (obj.header.is_64) "ELF64" else "ELF32",
             obj.header.endian,
-            obj.header.os_abi,
-            obj.header.abi_version,
+            obj.header.osabi,
+            obj.header.abiversion,
             obj.header.type,
             obj.header.machine,
             obj.header.entry,
@@ -1025,9 +1096,9 @@ pub fn format(obj: *const Elf, writer: *std.Io.Writer) std.Io.Writer.Error!void 
                 .TLS => "TLS",
                 _ => |st_type| switch (@backingInt(st_type)) {
                     @backingInt(STT.LOOS)...@backingInt(STT.HIOS) => blk: {
-                        if (obj.header.os_abi == .GNU) {
+                        if (obj.header.osabi == .GNU) {
                             if (st_type == STT.GNU_IFUNC) break :blk "GNU_IFUNC";
-                        } else if (obj.header.os_abi == .HPUX) {
+                        } else if (obj.header.osabi == .HPUX) {
                             if (st_type == STT.HP_OPAQUE) break :blk "HP_OPAQUE";
                             if (st_type == STT.HP_STUB) break :blk "HP_STUB";
                         }
@@ -1056,7 +1127,7 @@ pub fn format(obj: *const Elf, writer: *std.Io.Writer) std.Io.Writer.Error!void 
                 .WEAK => "WEAK",
                 _ => |st_bind| switch (@backingInt(st_bind)) {
                     @backingInt(STB.LOOS)...@backingInt(STB.HIOS) => blk: {
-                        if (obj.header.os_abi == .GNU) {
+                        if (obj.header.osabi == .GNU) {
                             if (st_bind == STB.GNU_UNIQUE) break :blk "GNU_UNIQUE";
                         }
                         break :blk "OS_unknown";
