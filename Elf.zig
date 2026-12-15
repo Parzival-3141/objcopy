@@ -36,7 +36,7 @@ const Header = struct {
     shstrndx: elf.Half,
 };
 
-pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
+pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) (objcopy.Error || error{ReadFailed})!Elf {
     const header: Header = blk: {
         // ident is endian agnostic, it only has single byte fields
         const ident = file_reader.interface.peekStructPointer(elf.Ident) catch |err| switch (err) {
@@ -94,7 +94,7 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
 
     // @Todo can we work around this? Are there use cases for running objcopy on files without a shstrtab?
     if (header.shstrndx == elf.SHN_UNDEF)
-        fatal("missing section .shstrtab: zig objcopy requires the section name string table in order to run", .{});
+        fatal("missing section .shstrtab: zig objcopy requires the section header string table in order to run", .{});
 
     const SHN_XINDEX = std.elf.SHN_HIRESERVE;
     if (header.shstrndx == SHN_XINDEX)
@@ -107,13 +107,61 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
     errdefer shdrtab.deinit(allocator);
 
     for (0..header.phnum) |i| {
-        try file_reader.seekTo(header.phoff + i * header.phentsize);
-        phdrs[i] = try elf.takeProgramHeader(&file_reader.interface, header.is_64, header.endian);
+        try seekTo(file_reader, header.phoff + i * header.phentsize);
+        phdrs[i] = elf.takeProgramHeader(&file_reader.interface, header.is_64, header.endian) catch |err| switch (err) {
+            error.EndOfStream => fatal("failed to read phdrs: unexpected end of file", .{}),
+            else => |e| return e,
+        };
     }
 
+    loadSections(&header, allocator, file_reader, &shdrtab) catch |err| switch (err) {
+        error.EndOfStream => fatal("failed to read sections: unexpected end of file", .{}),
+        else => |e| return e,
+    };
+
+    return .{
+        .header = header,
+        .phdr_table = phdrs,
+        .shdr_table = shdrtab,
+        .shstrtab = @fromBackingInt(@intCast(header.shstrndx)),
+    };
+}
+
+/// Captures fatal seek errors from file readers/writers.
+/// Will flush buffered data before seeking if file_rw_ptr is a writer.
+fn seekTo(file_rw_ptr: anytype, pos: u64) (std.Io.Cancelable || std.Io.UnexpectedError || switch (@TypeOf(file_rw_ptr)) {
+    *std.Io.File.Reader => error{ReadFailed},
+    *std.Io.File.Writer => error{WriteFailed},
+    else => @compileError("bad type"),
+})!void {
+    const is_reader = comptime @TypeOf(file_rw_ptr) == *std.Io.File.Reader;
+    const res = if (is_reader)
+        file_rw_ptr.seekTo(pos)
+    else w: {
+        try file_rw_ptr.interface.flush();
+        break :w file_rw_ptr.seekToUnbuffered(pos);
+    };
+    res catch |err| switch (err) {
+        error.Unseekable, error.AccessDenied => |e| fatal(
+            "unable to seek in " ++ (if (is_reader) "input" else "output") ++ " file: {t}",
+            .{e},
+        ),
+        else => |e| if (!is_reader) return e else switch (e) {
+            error.EndOfStream => {}, // swallow and let caller re-trigger
+            else => |e2| return e2,
+        },
+    };
+}
+
+fn loadSections(
+    header: *const Header,
+    allocator: Allocator,
+    file_reader: *std.Io.File.Reader,
+    shdrtab: *StableArray(Shdr),
+) (objcopy.Error || std.Io.Reader.Error)!void {
     // load section headers
     for (0..header.shnum) |i| {
-        try file_reader.seekTo(header.shoff + i * header.shentsize);
+        try seekTo(file_reader, header.shoff + i * header.shentsize);
         // @Cleanup remove cast when takeSectionHeader() returns Elf64.Shdr instead of a deprecated type
         const sh: *const elf.Elf64.Shdr = @ptrCast(
             &try elf.takeSectionHeader(&file_reader.interface, header.is_64, header.endian),
@@ -125,7 +173,7 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
             .sh_type = sh.type,
             .sh_flags = sh.flags.shf,
             .sh_addr = sh.addr,
-            .sh_link = @fromBackingInt(@intCast(sh.link)),
+            .sh_link = @fromBackingInt(sh.link),
             .sh_info = sh.info,
             .sh_addralign = sh.addralign,
             .sh_entsize = sh.entsize,
@@ -147,17 +195,15 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
                 sh.contents = .{ .symtab = try .initAliveCapacity(allocator, num_syms) };
                 errdefer sh.contents.symtab.deinit(allocator);
 
-                try file_reader.seekTo(sh.original_offset);
+                try seekTo(file_reader, sh.original_offset);
                 for (0..num_syms) |i| switch (header.is_64) {
                     inline else => |is_64| {
-                        const sym = file_reader.interface.takeStruct(
+                        const sym = try file_reader.interface.takeStruct(
                             if (is_64) std.elf.Elf64.Sym else std.elf.Elf32.Sym,
                             header.endian,
-                        ) catch |err| switch (err) {
-                            error.EndOfStream => fatal("invalid symbol table section: unexpected EOF", .{}),
-                            else => |e| return e,
-                        };
+                        );
 
+                        const SHN_XINDEX = std.elf.SHN_HIRESERVE;
                         if (sym.shndx == SHN_XINDEX) fatal( // @Incomplete
                             "symbol [{d}] has st_shndx value 'SHN_XINDEX'. This feature is currently unsupported.",
                             .{i},
@@ -181,7 +227,7 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
                 sh.contents = .{ .relocs = try .initAliveCapacity(allocator, num_entries) };
                 errdefer sh.contents.relocs.deinit(allocator);
 
-                try file_reader.seekTo(sh.original_offset);
+                try seekTo(file_reader, sh.original_offset);
                 for (0..num_entries) |i| switch (header.is_64) {
                     inline else => |is_64| {
                         const ElfN = if (is_64) std.elf.Elf64 else std.elf.Elf32;
@@ -210,26 +256,19 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) !Elf {
                 };
             },
             .GROUP => sh.contents = .{
-                .group = try .read(allocator, header, file_reader, sh.*),
+                .group = try .read(allocator, header.*, file_reader, sh.*),
             },
             .STRTAB => {
-                try file_reader.seekTo(sh.original_offset);
+                try seekTo(file_reader, sh.original_offset);
                 const buf = try file_reader.interface.readAlloc(allocator, sh.original_size);
                 sh.contents = .{ .strtab = .fromOwnedSlice(buf) };
             },
             else => {},
         }
     }
-
-    return .{
-        .header = header,
-        .phdr_table = phdrs,
-        .shdr_table = shdrtab,
-        .shstrtab = @fromBackingInt(@intCast(header.shstrndx)),
-    };
 }
 
-pub fn computeFinalLayout(obj: *Elf, temp: Allocator) !void {
+pub fn computeFinalLayout(obj: *Elf, temp: Allocator) Allocator.Error!void {
     // File layout must be kept in sync with `write()`
     obj.header.phnum = @intCast(obj.phdr_table.len);
     obj.header.shnum = @intCast(obj.shdr_table.alive.items.len);
@@ -317,7 +356,7 @@ pub fn write(
     input: *std.Io.File.Reader,
     output: *std.Io.File.Writer,
     ofmt: objcopy.ObjectFormat,
-) !void {
+) (objcopy.Error || std.Io.Writer.Error)!void {
     // File layout must be kept in sync with `computeFinalLayout()`
     _ = ofmt; // @Incomplete
     const io = input.io;
@@ -353,8 +392,7 @@ pub fn write(
             };
             try output.interface.writeStruct(ehdr, obj.header.endian);
 
-            try output.interface.flush();
-            try output.seekTo(obj.header.phoff);
+            try seekTo(output, obj.header.phoff);
             for (obj.phdr_table) |phdr| {
                 const tgt_phdr: ElfN.Phdr = .{
                     .type = phdr.type,
@@ -373,21 +411,42 @@ pub fn write(
                 const section: *const Shdr = &obj.shdr_table.storage.items[@backingInt(id)];
                 std.debug.assert(!section.dead);
                 std.debug.assert(section.final_offset != Shdr.null_offset);
-                try output.interface.flush();
-                try output.seekTo(section.final_offset);
+                try seekTo(output, section.final_offset);
 
                 switch (section.contents) {
                     .original => {
                         // pull unmodified data from input
                         std.debug.assert(section.original_offset != Shdr.null_offset);
-                        try input.seekTo(section.original_offset);
-                        _ = try output.interface.sendFileAll(input, .limited64(section.original_size));
+                        seekTo(input, section.original_offset) catch |err| switch (err) {
+                            error.ReadFailed => switch (input.err.?) {
+                                error.Canceled => |e| return e,
+                                else => |e| fatal("failed to seek in input file: {t}", .{e}),
+                            },
+                            else => |e| return e,
+                        };
+                        _ = output.interface.sendFileAll(input, .limited64(section.original_size)) catch |err| switch (err) {
+                            error.ReadFailed => switch (input.err.?) {
+                                error.Canceled => |e| return e,
+                                else => |e| fatal("failed to read from input file: {t}", .{e}),
+                            },
+                            else => |e| return e,
+                        };
                     },
                     .file => |file| {
                         defer file.handle.close(io);
                         var file_reader = file.handle.reader(io, &.{});
-                        const sent = try output.interface.sendFileAll(&file_reader, .unlimited); // unlimited to catch if the file grew too
-                        if (sent != file.size) fatal("add-section race condition! Expected file size: {d}, got {d}", .{ file.size, sent });
+                        // unlimited to catch if the file grew too
+                        const sent = output.interface.sendFileAll(&file_reader, .unlimited) catch |err| switch (err) {
+                            error.ReadFailed => switch (file_reader.err.?) {
+                                error.Canceled => |e| return e,
+                                else => |e| fatal("failed to read from file for added section {q}: {t}", .{ section.name(obj), e }),
+                            },
+                            else => |e| return e,
+                        };
+                        if (sent != file.size) fatal(
+                            "race condition while reading file for added section {q}! Expected file size: {d}, got {d}",
+                            .{ section.name(obj), file.size, sent },
+                        );
                     },
                     .symtab => |symtab| {
                         for (symtab.alive.items) |sym_id| {
@@ -447,8 +506,7 @@ pub fn write(
                 }
             }
 
-            try output.interface.flush();
-            try output.seekTo(obj.header.shoff);
+            try seekTo(output, obj.header.shoff);
             for (obj.shdr_table.alive.items) |id| {
                 const section: *const Shdr = &obj.shdr_table.storage.items[@backingInt(id)];
                 std.debug.assert(!section.dead);
@@ -480,7 +538,7 @@ pub fn write(
     }
 }
 
-pub fn removeSections(obj: *Elf, arena: Allocator, section_names: []const []const u8) !void {
+pub fn removeSections(obj: *Elf, arena: Allocator, section_names: []const []const u8) Allocator.Error!void {
     // @Cleanup currently there's two ways to reference sections, StableArray.Id and Shdr.Ref.
     // Consolidate Ref into Id. Working with StableArray.Ids is a little verbose right now
     // (lots of `storage.items[@intFromEnum(id)]`), so helper funcs should be added too.
@@ -934,12 +992,12 @@ const GroupSection = struct {
         header: Header,
         reader: *std.Io.File.Reader,
         sh: Shdr,
-    ) !GroupSection {
+    ) (objcopy.Error || std.Io.Reader.Error)!GroupSection {
         const num_entries = sh.original_size / @sizeOf(elf.Word);
         const section_refs = try arena.alloc(Shdr.Ref, num_entries - 1);
         errdefer arena.free(section_refs);
 
-        try reader.seekTo(sh.original_offset);
+        try seekTo(reader, sh.original_offset);
         const flags = try reader.interface.takeInt(elf.Word, header.endian);
         for (section_refs) |*ref| {
             ref.* = @fromBackingInt(@intCast(try reader.interface.takeInt(elf.Word, header.endian)));
@@ -1167,11 +1225,11 @@ pub fn format(obj: *const Elf, writer: *std.Io.Writer) std.Io.Writer.Error!void 
 
 fn StableArray(T: type) type {
     return struct {
-        // contains all items, alive or dead. Keyed by array index.
+        /// Contains all items, alive or dead. Keyed by array index.
         storage: std.ArrayList(T),
-        // all "alive" items, can be freely reordered without breaking references
+        /// All "alive" items, can be freely reordered without breaking references
         alive: std.ArrayList(Id),
-        // all "dead" items, can be freely reordered without breaking references
+        /// All "dead" items, can be freely reordered without breaking references
         dead: std.ArrayList(Id),
 
         const empty: @This() = .{

@@ -40,7 +40,9 @@ const help =
     \\
 ;
 
-pub fn main(init: std.process.Init) !void {
+pub const Error = std.mem.Allocator.Error || std.Io.Cancelable || std.Io.UnexpectedError;
+
+pub fn main(init: std.process.Init) Error!void {
     const io = init.io;
     const arena = init.arena.allocator();
 
@@ -65,8 +67,7 @@ pub fn main(init: std.process.Init) !void {
             else
                 fatal("unexpected positional argument: '{s}'", .{arg});
         } else if (strEql(arg, "-h") or strEql(arg, "--help")) {
-            var w = std.Io.File.stdout().writer(io, &.{}); // unbuffered, no need to flush
-            return w.interface.writeAll(help) catch w.err.?;
+            std.Io.File.stdout().writeStreamingAll(io, help) catch |err| fatal("failed to write to stdout: {t}", .{err});
         } else if (strEql(arg, "-O") or strEql(arg, "--output-target")) {
             const opt = args.next() orelse fatal("expected another argument after '{s}'", .{arg});
             opt_output_target =
@@ -128,17 +129,22 @@ pub fn main(init: std.process.Init) !void {
     const output_ofmt = opt_output_target orelse input_ofmt;
 
     const input_file = std.Io.Dir.cwd().openFile(io, input, .{}) catch |err|
-        fatal("failed to open {s}: {t}", .{ input, err });
+        fatal("failed to open {q}: {t}", .{ input, err });
     defer input_file.close(io);
 
-    const output_file = try std.Io.Dir.cwd().createFile(io, output, .{});
+    const output_file = std.Io.Dir.cwd().createFile(io, output, .{}) catch |err|
+        fatal("failed to create {q}: {t}", .{ output, err });
     defer output_file.close(io);
 
     var input_buffer: [4096]u8 = undefined;
     var input_reader = input_file.reader(io, &input_buffer);
 
     // @Incomplete this will eventually live behind an implementation agnostic API
-    var elf_obj: Elf = try .read(arena, &input_reader);
+    var elf_obj = Elf.read(arena, &input_reader) catch |err| switch (err) {
+        error.ReadFailed => fatal("failed to read {q}: {t}", .{ input, input_reader.err.? }),
+        error.WriteFailed => comptime unreachable, // the implementation should handle its own write errors
+        else => |e| return e,
+    };
 
     try elf_obj.removeSections(arena, opt_remove_sections.items);
     try elf_obj.addSections(io, arena, opt_add_sections.items);
@@ -150,8 +156,15 @@ pub fn main(init: std.process.Init) !void {
 
     var out_buffer: [4096]u8 = undefined;
     var out_writer = output_file.writer(io, &out_buffer);
-    try elf_obj.write(&input_reader, &out_writer, output_ofmt);
-    try out_writer.end();
+    elf_obj.write(&input_reader, &out_writer, output_ofmt) catch |err| switch (err) {
+        error.WriteFailed => fatal("failed to write to {q}: {t}", .{ input, out_writer.err.? }),
+        error.ReadFailed => comptime unreachable, // the implementation should handle its own read errors
+        else => |e| return e,
+    };
+    out_writer.end() catch |err| switch (err) {
+        error.WriteFailed => fatal("failed to flush {q}: {t}", .{ input, out_writer.err.? }),
+        else => |e| fatal("failed to flush {q}: {t}", .{ input, e }),
+    };
 }
 
 pub const ObjectFormat = enum {
