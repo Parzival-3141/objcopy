@@ -92,13 +92,6 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) (objcopy.Err
 
     // @Todo @Robustness validate input, at least to the degree required to do the work!
 
-    // @Todo can we work around this? Are there use cases for running objcopy on files without a shstrtab?
-    if (header.shstrndx == elf.SHN_UNDEF)
-        fatal("missing section .shstrtab: zig objcopy requires the section header string table in order to run", .{});
-
-    if (header.shstrndx == @backingInt(Shdr.Ref.xindex))
-        fatal("e_shstrndx has value 'SHN_XINDEX'. This feature is currently unsupported.", .{}); // @Incomplete
-
     const phdrs = try allocator.alloc(elf.Elf64.Phdr, header.phnum);
     errdefer allocator.free(phdrs);
 
@@ -152,6 +145,24 @@ fn seekTo(file_rw_ptr: anytype, pos: u64) (std.Io.Cancelable || std.Io.Unexpecte
     };
 }
 
+fn verifyShdrEntrySize(sh: *const Shdr, shstrtab: []const u8, size: usize) void {
+    if (sh.sh_entsize != size) fatal(
+        "{t} section {q} has bad entsize: expected '{d}', got '{d}'",
+        .{ sh.sh_type, getStrTabEntry(shstrtab, sh.sh_name), sh.sh_entsize, size },
+    );
+    if (sh.original_size % sh.sh_entsize != 0) fatal(
+        "{t} section {q} has size '{d}' which is not divisible by entsize '{d}'",
+        .{ sh.sh_type, getStrTabEntry(shstrtab, sh.sh_name), sh.original_size, sh.sh_entsize },
+    );
+}
+
+fn verifyShdrLink(sh: *const Shdr, shstrtab: []const u8, link: Shdr.Ref) void {
+    if (link == .undef or @backingInt(link) >= shdrtab.storage.items.len) fatal(
+        "{t} section {q} links to invalid section index '{d}'",
+        .{ sh.sh_type, getStrTabEntry(shstrtab, sh.sh_name), @backingInt(link) },
+    );
+}
+
 fn loadSections(
     header: *const Header,
     arena: Allocator,
@@ -182,10 +193,47 @@ fn loadSections(
             .dead = false,
         });
     }
+    // load string tables first, including the shrstrtab, to get section names
+    for (shdrtab.storage.items) |*sh| {
+        if (sh.sh_type != .STRTAB) continue;
+        try seekTo(file_reader, sh.original_offset);
+        // @Incomplete validate sentinel terminated buffer
+        const buf = try file_reader.interface.readAllocAll(arena, sh.original_size);
+        sh.contents = .{ .strtab = .fromOwnedSlice(buf) };
+    }
+
+    // @Todo can we work around this? Are there use cases for running objcopy on files without a shstrtab?
+    if (header.shstrndx == elf.SHN_UNDEF)
+        fatal("missing section shstrtab: zig objcopy requires the section header string table in order to run", .{});
+    if (header.shstrndx == @backingInt(Shdr.Ref.xindex))
+        fatal("e_shstrndx has value 'SHN_XINDEX'. This feature is currently unsupported.", .{}); // @Incomplete
+    if (header.shstrndx >= shdrtab.storage.items.len) fatal(
+        "failed to load shstrtab: shstrndx ({d}) >= shnum ({d})",
+        .{ header.shstrndx, shdrtab.storage.items.len },
+    );
+    if (shdrtab.storage.items[header.shstrndx].contents != .strtab)
+        fatal("failed to load shstrtab: shstrndx is not a STRTAB section", .{});
+
+    const shstrtab = shdrtab.storage.items[header.shstrndx].contents.strtab.items;
+
     // load section contents
     // @Robustness leaks memory on error!
-    for (shdrtab.storage.items) |*sh| {
+    for (shdrtab.storage.items, 0..) |*sh, sh_idx| {
+        if (sh.sh_name > shstrtab.len) fatal(
+            "{s} section [{d}] links to invalid header name index '{d}'",
+            .{
+                switch (sh.sh_type) {
+                    _ => "unknown",
+                    else => |t| @tagName(t),
+                },
+                sh_idx,
+                sh.sh_name,
+            },
+        );
+
         switch (sh.sh_type) {
+            .STRTAB => {}, // handled above
+
             .NULL,
             .PROGBITS,
             .NOTE,
@@ -203,10 +251,24 @@ fn loadSections(
             .DYNAMIC => {}, // @Incomplete
             .SYMTAB_SHNDX => {}, // @Incomplete
 
-            .SYMTAB, .DYNSYM => {
+            .SYMTAB, .DYNSYM => |sym_ty| {
+                const sym_size: usize = if (header.is_64) @sizeOf(elf.Elf64.Sym) else @sizeOf(std.elf.Elf32.Sym);
+                verifyShdrEntrySize(sh, shstrtab, sym_size);
+                verifyShdrLink(sh, shstrtab, sh.sh_link);
+                switch (shdrtab.storage.items[@backingInt(sh.sh_link)].sh_type) {
+                    .STRTAB => {},
+                    else => fatal("{t} section {q} links to non-strtab section {q}", .{
+                        sym_ty,
+                        getStrTabEntry(shstrtab, sh.sh_name),
+                        getStrTabEntry(shstrtab, shdrtab.storage.items[@backingInt(sh.sh_link)].sh_name),
+                    }),
+                }
+
                 const num_syms = sh.original_size / sh.sh_entsize;
-                if (sh.sh_info > num_syms) fatal("invalid symbol table section header: bad sh_info", .{});
-                if (@backingInt(sh.sh_link) == std.elf.SHN_UNDEF) fatal("invalid symbol table section header: bad sh_link", .{});
+                if (sh.sh_info > num_syms) fatal(
+                    "{t} section {q} links to invalid symbol index '{d}')",
+                    .{ sym_ty, getStrTabEntry(shstrtab, sh.sh_name), sh.sh_info },
+                );
 
                 sh.contents = .{ .symtab = try .initAliveCapacity(arena, num_syms) };
                 errdefer sh.contents.symtab.deinit(arena);
@@ -219,9 +281,14 @@ fn loadSections(
                             header.endian,
                         );
 
-                        if (sym.shndx == @backingInt(Shdr.Ref.xindex)) fatal( // @Incomplete
-                            "symbol [{d}] has st_shndx value 'SHN_XINDEX'. This feature is currently unsupported.",
-                            .{i},
+                        const shndx: Shdr.Ref = @fromBackingInt(sym.shndx);
+                        if (shndx == .xindex) fatal( // @Incomplete
+                            "symbol [{d}] in section {q} has shndx value 'SHN_XINDEX'. This feature is currently unsupported.",
+                            .{ i, getStrTabEntry(shstrtab, sh.sh_name) },
+                        );
+                        if (!shndx.reserved() and sym.shndx >= shdrtab.storage.items.len) fatal(
+                            "symbol [{d}] in section {q} links to invalid section index '{d}'",
+                            .{ i, getStrTabEntry(shstrtab, sh.sh_name), sym.shndx },
                         );
 
                         sh.contents.symtab.alive.appendAssumeCapacity(@fromBackingInt(@intCast(i)));
@@ -238,6 +305,22 @@ fn loadSections(
                 };
             },
             .REL, .RELA => |rel_ty| {
+                const rel_size: usize = switch (header.is_64) {
+                    true => if (rel_ty == .REL) @sizeOf(elf.Elf64.Rel) else @sizeOf(elf.Elf64.Rela),
+                    false => if (rel_ty == .REL) @sizeOf(elf.Elf32.Rel) else @sizeOf(elf.Elf32.Rela),
+                };
+                verifyShdrEntrySize(sh, shstrtab, rel_size);
+                verifyShdrLink(sh, shstrtab, sh.sh_link);
+                verifyShdrLink(sh, shstrtab, sh.sh_info);
+                switch (shdrtab.storage.items[@backingInt(sh.sh_link)].sh_type) {
+                    .SYMTAB, .DYNSYM => {},
+                    else => fatal("{t} section {q} links to non-symtab section {q}", .{
+                        rel_ty,
+                        getStrTabEntry(shstrtab, sh.sh_name),
+                        getStrTabEntry(shstrtab, shdrtab.storage.items[@backingInt(sh.sh_link)].sh_name),
+                    }),
+                }
+
                 const num_entries = sh.original_size / sh.sh_entsize;
                 sh.contents = .{ .relocs = try .initAliveCapacity(arena, num_entries) };
                 errdefer sh.contents.relocs.deinit(arena);
@@ -259,7 +342,7 @@ fn loadSections(
                         );
                         rel.info = .{
                             .type = info.type,
-                            .sym = info.sym,
+                            .sym = info.sym, // @Incomplete verify symbol index is in range
                         };
                         if (rel_ty == .RELA) {
                             rel.addend = try file_reader.interface.takeInt(
@@ -271,21 +354,38 @@ fn loadSections(
                 };
             },
             .GROUP => {
+                verifyShdrEntrySize(sh, shstrtab, @sizeOf(elf.Word));
+                verifyShdrLink(sh, shstrtab, sh.sh_link);
+                switch (shdrtab.storage.items[@backingInt(sh.sh_link)].sh_type) {
+                    .SYMTAB, .DYNSYM => {},
+                    else => fatal("{t} section {q} links to non-symtab section {q}", .{
+                        sh.sh_type,
+                        getStrTabEntry(shstrtab, sh.sh_name),
+                        getStrTabEntry(shstrtab, shdrtab.storage.items[@backingInt(sh.sh_link)].sh_name),
+                    }),
+                }
+                // @Incomplete verify symbol index (sh_info) is in range
+                // @Todo this could just be a warning, and we supply an empty flags value
+                if (sh.original_size == 0) fatal(
+                    "{t} section {q} is missing group flags value",
+                    .{ sh.sh_type, getStrTabEntry(shstrtab, sh.sh_name) },
+                );
+
                 const num_entries = sh.original_size / @sizeOf(elf.Word);
                 const section_refs = try arena.alloc(Shdr.Ref, num_entries - 1);
                 errdefer arena.free(section_refs);
 
                 try seekTo(file_reader, sh.original_offset);
                 const flags = try file_reader.interface.takeInt(elf.Word, header.endian);
-                for (section_refs) |*ref| {
-                    ref.* = @fromBackingInt(try file_reader.interface.takeInt(elf.Word, header.endian));
+                for (section_refs, 0..) |*ref, i| {
+                    const shndx = try file_reader.interface.takeInt(elf.Word, header.endian);
+                    if (shndx > shdrtab.storage.items.len) fatal(
+                        "group entry [{d}] in section {q} links to invalid section index '{d}'",
+                        .{ i, getStrTabEntry(shstrtab, sh.sh_name), shndx },
+                    );
+                    ref.* = @fromBackingInt(shndx);
                 }
                 sh.contents = .{ .group = .{ .flags = flags, .sections = .fromOwnedSlice(section_refs) } };
-            },
-            .STRTAB => {
-                try seekTo(file_reader, sh.original_offset);
-                const buf = try file_reader.interface.readAlloc(arena, sh.original_size);
-                sh.contents = .{ .strtab = .fromOwnedSlice(buf) };
             },
         }
     }
@@ -722,7 +822,6 @@ pub fn removeSections(obj: *Elf, arena: Allocator, section_names: []const []cons
 
                 // check relocation entries for references to dead sections
                 const symtab = &obj.shdr_table.storage.items[@backingInt(alive_section.sh_link)];
-                if (symtab.sh_type != .SYMTAB) fatal("bad REL.sh_link, expected SYMTAB, got {t}", .{symtab.sh_type}); // @Cleanup should we be verifying links during removal?
 
                 for (alive_section.contents.relocs.alive.items) |rel_id| {
                     const rel = &alive_section.contents.relocs.storage.items[@backingInt(rel_id)];
@@ -856,6 +955,7 @@ fn insertShString(
     return str_idx;
 }
 
+// @Todo make this safer
 fn getStrTabEntry(strtab: []const u8, off: u32) [:0]const u8 {
     const slice = strtab[off..];
     return slice[0..std.mem.findScalar(u8, slice, 0).? :0];
