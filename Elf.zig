@@ -156,7 +156,12 @@ fn verifyShdrEntrySize(sh: *const Shdr, shstrtab: []const u8, size: usize) void 
     );
 }
 
-fn verifyShdrLink(sh: *const Shdr, shstrtab: []const u8, link: Shdr.Ref) void {
+fn verifyShdrLink(
+    sh: *const Shdr,
+    shdrtab: *const StableArray(Shdr),
+    shstrtab: []const u8,
+    link: Shdr.Ref,
+) void {
     if (link == .undef or @backingInt(link) >= shdrtab.storage.items.len) fatal(
         "{t} section {q} links to invalid section index '{d}'",
         .{ sh.sh_type, getStrTabEntry(shstrtab, sh.sh_name), @backingInt(link) },
@@ -254,7 +259,7 @@ fn loadSections(
             .SYMTAB, .DYNSYM => |sym_ty| {
                 const sym_size: usize = if (header.is_64) @sizeOf(elf.Elf64.Sym) else @sizeOf(std.elf.Elf32.Sym);
                 verifyShdrEntrySize(sh, shstrtab, sym_size);
-                verifyShdrLink(sh, shstrtab, sh.sh_link);
+                verifyShdrLink(sh, shdrtab, shstrtab, sh.sh_link);
                 switch (shdrtab.storage.items[@backingInt(sh.sh_link)].sh_type) {
                     .STRTAB => {},
                     else => fatal("{t} section {q} links to non-strtab section {q}", .{
@@ -310,8 +315,8 @@ fn loadSections(
                     false => if (rel_ty == .REL) @sizeOf(elf.Elf32.Rel) else @sizeOf(elf.Elf32.Rela),
                 };
                 verifyShdrEntrySize(sh, shstrtab, rel_size);
-                verifyShdrLink(sh, shstrtab, sh.sh_link);
-                verifyShdrLink(sh, shstrtab, sh.sh_info);
+                verifyShdrLink(sh, shdrtab, shstrtab, sh.sh_link);
+                verifyShdrLink(sh, shdrtab, shstrtab, @fromBackingInt(sh.sh_info));
                 switch (shdrtab.storage.items[@backingInt(sh.sh_link)].sh_type) {
                     .SYMTAB, .DYNSYM => {},
                     else => fatal("{t} section {q} links to non-symtab section {q}", .{
@@ -355,7 +360,7 @@ fn loadSections(
             },
             .GROUP => {
                 verifyShdrEntrySize(sh, shstrtab, @sizeOf(elf.Word));
-                verifyShdrLink(sh, shstrtab, sh.sh_link);
+                verifyShdrLink(sh, shdrtab, shstrtab, sh.sh_link);
                 switch (shdrtab.storage.items[@backingInt(sh.sh_link)].sh_type) {
                     .SYMTAB, .DYNSYM => {},
                     else => fatal("{t} section {q} links to non-symtab section {q}", .{
