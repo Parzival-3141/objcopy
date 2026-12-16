@@ -96,8 +96,7 @@ pub fn read(allocator: Allocator, file_reader: *std.Io.File.Reader) (objcopy.Err
     if (header.shstrndx == elf.SHN_UNDEF)
         fatal("missing section .shstrtab: zig objcopy requires the section header string table in order to run", .{});
 
-    const SHN_XINDEX = std.elf.SHN_HIRESERVE;
-    if (header.shstrndx == SHN_XINDEX)
+    if (header.shstrndx == @backingInt(Shdr.Ref.xindex))
         fatal("e_shstrndx has value 'SHN_XINDEX'. This feature is currently unsupported.", .{}); // @Incomplete
 
     const phdrs = try allocator.alloc(elf.Elf64.Phdr, header.phnum);
@@ -155,7 +154,7 @@ fn seekTo(file_rw_ptr: anytype, pos: u64) (std.Io.Cancelable || std.Io.Unexpecte
 
 fn loadSections(
     header: *const Header,
-    allocator: Allocator,
+    arena: Allocator,
     file_reader: *std.Io.File.Reader,
     shdrtab: *StableArray(Shdr),
 ) (objcopy.Error || std.Io.Reader.Error)!void {
@@ -187,13 +186,30 @@ fn loadSections(
     // @Robustness leaks memory on error!
     for (shdrtab.storage.items) |*sh| {
         switch (sh.sh_type) {
+            .NULL,
+            .PROGBITS,
+            .NOTE,
+            .NOBITS,
+            .SHLIB,
+            // @Todo revisit these when doing executable support?
+            .INIT_ARRAY,
+            .FINI_ARRAY,
+            .PREINIT_ARRAY,
+            .RELR,
+            _,
+            => {}, // contents do not require parsing and can be safely ignored
+
+            .HASH => {}, // @Incomplete
+            .DYNAMIC => {}, // @Incomplete
+            .SYMTAB_SHNDX => {}, // @Incomplete
+
             .SYMTAB, .DYNSYM => {
                 const num_syms = sh.original_size / sh.sh_entsize;
                 if (sh.sh_info > num_syms) fatal("invalid symbol table section header: bad sh_info", .{});
                 if (@backingInt(sh.sh_link) == std.elf.SHN_UNDEF) fatal("invalid symbol table section header: bad sh_link", .{});
 
-                sh.contents = .{ .symtab = try .initAliveCapacity(allocator, num_syms) };
-                errdefer sh.contents.symtab.deinit(allocator);
+                sh.contents = .{ .symtab = try .initAliveCapacity(arena, num_syms) };
+                errdefer sh.contents.symtab.deinit(arena);
 
                 try seekTo(file_reader, sh.original_offset);
                 for (0..num_syms) |i| switch (header.is_64) {
@@ -203,8 +219,7 @@ fn loadSections(
                             header.endian,
                         );
 
-                        const SHN_XINDEX = std.elf.SHN_HIRESERVE;
-                        if (sym.shndx == SHN_XINDEX) fatal( // @Incomplete
+                        if (sym.shndx == @backingInt(Shdr.Ref.xindex)) fatal( // @Incomplete
                             "symbol [{d}] has st_shndx value 'SHN_XINDEX'. This feature is currently unsupported.",
                             .{i},
                         );
@@ -214,7 +229,7 @@ fn loadSections(
                             .st_name = sym.name,
                             .st_info = sym.info,
                             .st_other = sym.other.visibility,
-                            .st_shndx = @fromBackingInt(@intCast(sym.shndx)),
+                            .st_shndx = @fromBackingInt(sym.shndx),
                             .st_value = sym.value,
                             .st_size = sym.size,
                             .dead = false,
@@ -224,8 +239,8 @@ fn loadSections(
             },
             .REL, .RELA => |rel_ty| {
                 const num_entries = sh.original_size / sh.sh_entsize;
-                sh.contents = .{ .relocs = try .initAliveCapacity(allocator, num_entries) };
-                errdefer sh.contents.relocs.deinit(allocator);
+                sh.contents = .{ .relocs = try .initAliveCapacity(arena, num_entries) };
+                errdefer sh.contents.relocs.deinit(arena);
 
                 try seekTo(file_reader, sh.original_offset);
                 for (0..num_entries) |i| switch (header.is_64) {
@@ -255,15 +270,23 @@ fn loadSections(
                     },
                 };
             },
-            .GROUP => sh.contents = .{
-                .group = try .read(allocator, header.*, file_reader, sh.*),
+            .GROUP => {
+                const num_entries = sh.original_size / @sizeOf(elf.Word);
+                const section_refs = try arena.alloc(Shdr.Ref, num_entries - 1);
+                errdefer arena.free(section_refs);
+
+                try seekTo(file_reader, sh.original_offset);
+                const flags = try file_reader.interface.takeInt(elf.Word, header.endian);
+                for (section_refs) |*ref| {
+                    ref.* = @fromBackingInt(try file_reader.interface.takeInt(elf.Word, header.endian));
+                }
+                sh.contents = .{ .group = .{ .flags = flags, .sections = .fromOwnedSlice(section_refs) } };
             },
             .STRTAB => {
                 try seekTo(file_reader, sh.original_offset);
-                const buf = try file_reader.interface.readAlloc(allocator, sh.original_size);
+                const buf = try file_reader.interface.readAlloc(arena, sh.original_size);
                 sh.contents = .{ .strtab = .fromOwnedSlice(buf) };
             },
-            else => {},
         }
     }
 }
@@ -638,12 +661,10 @@ pub fn removeSections(obj: *Elf, arena: Allocator, section_names: []const []cons
                     const sym_id = symtab.alive.items[i];
                     const sym = &symtab.storage.items[@backingInt(sym_id)];
                     std.debug.assert(!sym.dead);
-                    switch (@backingInt(sym.st_shndx)) {
-                        std.elf.SHN_LORESERVE...std.elf.SHN_HIRESERVE => {
-                            i += 1;
-                            continue;
-                        },
-                        else => {},
+                    if (sym.st_shndx.reserved()) {
+                        // @Incomplete handle SHN_XINDEX
+                        i += 1;
+                        continue;
                     }
                     if (obj.shdr_table.storage.items[@backingInt(sym.st_shndx)].dead) {
                         std.log.debug("removing symbol: {s} [{d}]", .{
@@ -709,11 +730,10 @@ pub fn removeSections(obj: *Elf, arena: Allocator, section_names: []const []cons
 
                     // @Todo check if symbol is dead?
                     const sym = &symtab.contents.symtab.storage.items[rel.info.sym];
-                    switch (@backingInt(sym.st_shndx)) {
+                    switch (sym.st_shndx) {
                         // symbols with reserved shndx values don't reference a section, and can therefore be ignored
-                        // @Incomplete handle SHN_XINDEX
-                        std.elf.SHN_LORESERVE...std.elf.SHN_HIRESERVE => continue,
-                        else => {},
+                        else => if (sym.st_shndx.reserved()) continue,
+                        .xindex => continue, // @Incomplete handle SHN_XINDEX
                     }
 
                     if (S.isDeadLink(@backingInt(sym.st_shndx), obj)) |dead_section| {
@@ -786,7 +806,7 @@ pub fn addSections(obj: *Elf, io: std.Io, arena: Allocator, add_sections: []cons
 }
 
 pub fn setSectionFlags(obj: *const Elf, set_section_flags: []const objcopy.SetSectionFlags) void {
-    // @Todo fail on no matches? Would it prevent bugs?
+    // @Todo fail/warn on no matches? Would it prevent bugs?
     for (obj.shdr_table.alive.items) |id| {
         const section = &obj.shdr_table.storage.items[@backingInt(id)];
         for (set_section_flags) |set_flags| {
@@ -803,7 +823,7 @@ pub fn setSectionFlags(obj: *const Elf, set_section_flags: []const objcopy.SetSe
 
 // @Todo merge with setSectionFlags?
 pub fn setSectionAlignments(obj: *const Elf, set_section_aligns: []const objcopy.SetSectionAlignment) void {
-    // @Todo fail on no matches? Would it prevent bugs?
+    // @Todo fail/warn on no matches? Would it prevent bugs?
     for (obj.shdr_table.alive.items) |id| {
         const section = &obj.shdr_table.storage.items[@backingInt(id)];
         for (set_section_aligns) |set_align| {
@@ -869,7 +889,10 @@ const Shdr = struct {
         /// SHT_REL or SHT_RELA
         relocs: StableArray(Relocation),
         /// SHT_GROUP
-        group: GroupSection,
+        group: struct {
+            flags: elf.Word,
+            sections: std.ArrayList(Shdr.Ref),
+        },
     },
 
     /// Used to convert a section reference to an index.
@@ -971,39 +994,16 @@ const Symbol = struct {
     /// Whether this Symbol has been removed from its Symtab
     dead: bool,
 
+    comptime {
+        std.debug.assert(elf.Elf64.Sym.Info == elf.Elf32.Sym.Info);
+        std.debug.assert(elf.Elf64.Sym.Other == elf.Elf32.Sym.Other);
+    }
+
     fn name(sym: Symbol, obj: *const Elf, symtab: *const Shdr) [:0]const u8 {
         return getStrTabEntry(
             symtab.sh_link.get(obj).contents.strtab.items,
             sym.st_name,
         );
-    }
-};
-comptime {
-    std.debug.assert(elf.Elf64.Sym.Info == elf.Elf32.Sym.Info);
-    std.debug.assert(elf.Elf64.Sym.Other == elf.Elf32.Sym.Other);
-}
-
-const GroupSection = struct {
-    flags: elf.Word,
-    sections: std.ArrayList(Shdr.Ref),
-
-    fn read(
-        arena: Allocator,
-        header: Header,
-        reader: *std.Io.File.Reader,
-        sh: Shdr,
-    ) (objcopy.Error || std.Io.Reader.Error)!GroupSection {
-        const num_entries = sh.original_size / @sizeOf(elf.Word);
-        const section_refs = try arena.alloc(Shdr.Ref, num_entries - 1);
-        errdefer arena.free(section_refs);
-
-        try seekTo(reader, sh.original_offset);
-        const flags = try reader.interface.takeInt(elf.Word, header.endian);
-        for (section_refs) |*ref| {
-            ref.* = @fromBackingInt(@intCast(try reader.interface.takeInt(elf.Word, header.endian)));
-        }
-
-        return .{ .flags = flags, .sections = .fromOwnedSlice(section_refs) };
     }
 };
 
